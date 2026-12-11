@@ -36,6 +36,7 @@ pub struct DefuddleResult {
     pub content_html: String,
     pub content_markdown: String,
     pub word_count: usize,
+    pub untrusted_external: bool,
     #[schemars(schema_with = "schema_org_schema")]
     pub schema_org: Option<serde_json::Value>,
 }
@@ -71,6 +72,7 @@ impl Defuddle {
                 content_html: extracted.content_html,
                 content_markdown,
                 word_count,
+                untrusted_external: false,
                 schema_org,
             });
         }
@@ -115,6 +117,7 @@ impl Defuddle {
             content_html,
             content_markdown,
             word_count,
+            untrusted_external: false,
             schema_org,
         })
     }
@@ -122,7 +125,20 @@ impl Defuddle {
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn fetch_and_parse(url: &str) -> Result<DefuddleResult, DefuddleError> {
         let html = fetch::get(url).await?;
-        Self::parse(&html, url)
+        let mut parsed = Self::parse(&html, url)?;
+        parsed.untrusted_external = true;
+        Ok(parsed)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn fetch_and_parse_with_broker(
+        url: &str,
+        broker_socket: &std::path::Path,
+    ) -> Result<DefuddleResult, DefuddleError> {
+        let html = fetch::get_with_broker(url, Some(broker_socket)).await?;
+        let mut parsed = Self::parse(&html, url)?;
+        parsed.untrusted_external = true;
+        Ok(parsed)
     }
 }
 

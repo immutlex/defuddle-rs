@@ -26,25 +26,32 @@ dom_query = "0.27.0"
 schemars = "1.2.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
-tokio = { version = "1", features = ["rt", "macros", "fs"] }
-rmcp = { version = "=3.1.4", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+reqwest = { version = "*", default-features = false, features = ["json", "native-tls", "rustls-tls-native-roots", "rustls-tls-webpki-roots"], optional = true }
+tokio = { version = "1", features = ["rt", "macros", "fs", "net", "io-util"] }
+tokio-util = "0.7"
+rmcp = { version = "*", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 axum = { version = "0.8", features = ["http1", "tokio"], default-features = false }
 uniffi = { version = "0.31.0", features = ["cli", "tokio"] }
+cap-std = "3"
+flate2 = "1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+serde_yaml = "*"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
-rmcp = { version = "=3.1.4", features = ["client", "server", "macros", "transport-io", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "*", features = ["client", "server", "macros", "transport-io", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 tempfile = "3.27.0"
 flate2 = "1"
-serde_yaml = "*"
 
 [build-dependencies]
 uniffi = { version = "0.31.0", features = ["build"] }
 
 [features]
-default = []
-direct-fetch = []
+default = ["direct-fetch"]
+direct-fetch = ["dep:reqwest"]

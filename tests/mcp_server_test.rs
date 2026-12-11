@@ -1,11 +1,19 @@
 use std::collections::BTreeSet;
 use std::error::Error;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 
 use rmcp::{
     ClientHandler, ServiceExt,
     model::{CallToolRequestParams, ClientInfo},
 };
 use serde_json::json;
+#[cfg(unix)]
+use tempfile::{TempDir, tempdir};
+#[cfg(unix)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
+use tokio::net::UnixListener;
 
 use defuddle_rs::DefuddleResult;
 
@@ -66,9 +74,38 @@ fn example_html() -> String {
     std::fs::read_to_string(path).expect("fixture should load")
 }
 
-async fn spawn_fixture_server() -> Result<String, Box<dyn Error>> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
+#[cfg(unix)]
+async fn spawn_client_and_server_with_broker(
+    broker_socket: &Path,
+) -> Result<rmcp::service::RunningService<rmcp::RoleClient, DummyClient>, Box<dyn Error>> {
+    let (server_transport, client_transport) = tokio::io::duplex(16 * 1024);
+    let broker_socket = broker_socket.to_owned();
+    tokio::spawn(async move {
+        let server = defuddle_rs::mcp::DefuddleMcpServer::with_workspace_and_broker(
+            None,
+            Some(broker_socket),
+        );
+        let running = server
+            .serve(server_transport)
+            .await
+            .expect("server should start");
+        running.waiting().await.expect("server should stay healthy");
+    });
+    Ok(DummyClient.serve(client_transport).await?)
+}
+
+#[cfg(unix)]
+struct BrokerFixture {
+    url: String,
+    socket: PathBuf,
+    _dir: TempDir,
+}
+
+#[cfg(unix)]
+async fn spawn_fixture_server() -> Result<BrokerFixture, Box<dyn Error>> {
+    let dir = tempdir()?;
+    let socket = dir.path().join("broker.sock");
+    let listener = UnixListener::bind(&socket)?;
     let html = example_html();
 
     tokio::spawn(async move {
@@ -78,8 +115,6 @@ async fn spawn_fixture_server() -> Result<String, Box<dyn Error>> {
             };
             let body = html.clone();
             tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
                 let mut buffer = [0_u8; 4096];
                 let _ = socket.read(&mut buffer).await;
                 let response = format!(
@@ -93,7 +128,11 @@ async fn spawn_fixture_server() -> Result<String, Box<dyn Error>> {
         }
     });
 
-    Ok(format!("http://{address}/example"))
+    Ok(BrokerFixture {
+        url: "https://fixture.example/example".to_owned(),
+        socket,
+        _dir: dir,
+    })
 }
 
 fn first_text(result: &rmcp::model::CallToolResult) -> &str {
@@ -180,6 +219,7 @@ async fn parse_html_tool_returns_full_defuddle_result() -> Result<(), Box<dyn Er
         .expect("parse_html should return structured content");
     let parsed: DefuddleResult = serde_json::from_value(structured)?;
     assert_eq!(parsed.title, "Example Domain");
+    assert!(!parsed.untrusted_external);
     assert!(parsed.content_markdown.contains("documentation examples"));
     let text_json: serde_json::Value = serde_json::from_str(first_text(&result))?;
     assert_eq!(text_json, serde_json::to_value(&parsed)?);
@@ -264,14 +304,15 @@ async fn extract_markdown_tool_returns_markdown_without_html() -> Result<(), Box
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn fetch_and_parse_url_tool_fetches_and_parses_remote_html() -> Result<(), Box<dyn Error>> {
-    let client = spawn_client_and_server().await?;
-    let url = spawn_fixture_server().await?;
+    let fixture = spawn_fixture_server().await?;
+    let client = spawn_client_and_server_with_broker(&fixture.socket).await?;
 
     let result = client
         .call_tool(
             CallToolRequestParams::new("fetch_and_parse_url")
-                .with_arguments(json!({ "url": url }).as_object().unwrap().clone()),
+                .with_arguments(json!({ "url": fixture.url }).as_object().unwrap().clone()),
         )
         .await?;
 
@@ -282,6 +323,7 @@ async fn fetch_and_parse_url_tool_fetches_and_parses_remote_html() -> Result<(),
         .expect("fetch_and_parse_url should return structured content");
     let parsed: DefuddleResult = serde_json::from_value(structured)?;
     assert_eq!(parsed.title, "Example Domain");
+    assert!(parsed.untrusted_external);
 
     client.cancel().await?;
     Ok(())

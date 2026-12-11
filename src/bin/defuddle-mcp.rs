@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::path::PathBuf;
 
 use axum::Router;
 use defuddle_rs::mcp::DefuddleMcpServer;
@@ -14,7 +15,8 @@ const DEFAULT_PATH: &str = "/mcp";
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
-        None | Some("stdio") => run_stdio().await?,
+        None => run_stdio(std::iter::empty()).await?,
+        Some("stdio") => run_stdio(args).await?,
         Some("http") => run_http(args).await?,
         Some("--help") | Some("-h") | Some("help") => print_help(),
         Some(other) => {
@@ -26,8 +28,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn run_stdio() -> Result<(), Box<dyn Error>> {
-    let server = DefuddleMcpServer::new();
+async fn run_stdio(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let options = CommonOptions::parse(args)?;
+    let server = options
+        .workspace_root
+        .map(|root| DefuddleMcpServer::with_workspace_root(Some(root)))
+        .unwrap_or_else(DefuddleMcpServer::new);
     let running = server.serve(stdio()).await?;
     running.waiting().await?;
     Ok(())
@@ -40,7 +46,12 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(!options.stateless)
         .with_json_response(options.json_response);
-    let service = DefuddleMcpServer::streamable_http_service(config);
+    let service = match options.workspace_root.clone() {
+        Some(root) => {
+            DefuddleMcpServer::streamable_http_service_with_workspace_root(config, Some(root))
+        }
+        None => DefuddleMcpServer::streamable_http_service(config),
+    };
     let router = Router::new().nest_service(&path, service);
     let listener = tokio::net::TcpListener::bind(&options.bind).await?;
 
@@ -57,6 +68,7 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
 struct HttpOptions {
     bind: String,
     path: String,
+    workspace_root: Option<PathBuf>,
     stateless: bool,
     json_response: bool,
 }
@@ -66,6 +78,7 @@ impl Default for HttpOptions {
         Self {
             bind: DEFAULT_BIND.to_string(),
             path: DEFAULT_PATH.to_string(),
+            workspace_root: None,
             stateless: false,
             json_response: false,
         }
@@ -80,6 +93,10 @@ impl HttpOptions {
             match arg.as_str() {
                 "--bind" => options.bind = expect_value(&mut args, "--bind")?,
                 "--path" => options.path = expect_value(&mut args, "--path")?,
+                "--workspace-root" => {
+                    options.workspace_root =
+                        Some(PathBuf::from(expect_value(&mut args, "--workspace-root")?))
+                }
                 "--stateless" => options.stateless = true,
                 "--json-response" => options.json_response = true,
                 "--help" | "-h" => {
@@ -96,6 +113,31 @@ impl HttpOptions {
             return Err("--json-response requires --stateless".into());
         }
 
+        Ok(options)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CommonOptions {
+    workspace_root: Option<PathBuf>,
+}
+
+impl CommonOptions {
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, Box<dyn Error>> {
+        let mut options = Self::default();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--workspace-root" => {
+                    options.workspace_root =
+                        Some(PathBuf::from(expect_value(&mut args, "--workspace-root")?))
+                }
+                "--help" | "-h" => {
+                    print_help();
+                    std::process::exit(0);
+                }
+                other => return Err(format!("unknown stdio option: {other}").into()),
+            }
+        }
         Ok(options)
     }
 }
@@ -121,6 +163,7 @@ fn print_help() {
         "defuddle-mcp\n\n\
 Usage:\n  defuddle-mcp [stdio]\n  defuddle-mcp http [--bind ADDR] [--path PATH] [--stateless --json-response]\n\n\
 Modes:\n  stdio   Run the MCP server over stdio (default)\n  http    Run the MCP server over streamable HTTP\n\n\
+Options:\n  --workspace-root DIR  Confine fetch_and_save_markdown below this directory\n\n\
 HTTP options:\n  --bind ADDR         Listen address (default: {DEFAULT_BIND})\n  --path PATH         HTTP mount path (default: {DEFAULT_PATH})\n  --stateless         Disable sessionful HTTP mode\n  --json-response     Return application/json in stateless mode\n"
     );
 }

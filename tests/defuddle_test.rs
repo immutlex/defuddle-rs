@@ -102,6 +102,7 @@ fn example_com_markdown_matches_defuddle() {
     let html = fixture("example.html");
     let expected = fixture("example.expected.md");
     let result = Defuddle::parse(&html, "https://example.com").unwrap();
+    let expected = expected.replace("\r\n", "\n");
 
     assert_eq!(
         result.content_markdown.trim(),

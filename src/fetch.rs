@@ -1,122 +1,403 @@
-//! HTTP fetch — retrieve web pages via reqwest.
+//! HTTP fetch through Kagmus's broker, with an optional standalone direct-fetch feature.
 
-use std::error::Error;
+#[cfg(feature = "direct-fetch")]
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+use flate2::read::MultiGzDecoder;
+#[cfg(unix)]
+use http_body_util::BodyExt;
+use hyper::StatusCode;
+use url::Url;
 
 use crate::DefuddleError;
 
-/// Fetch the HTML content of a URL.
+#[cfg(not(feature = "direct-fetch"))]
+const DEFAULT_BROKER_SOCKET: &str = "/wing/broker.sock";
+const MAX_REDIRECTS: usize = 5;
+const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
+#[cfg(any(unix, feature = "direct-fetch"))]
+const MAX_ENCODED_BODY_BYTES: u64 = 16 * 1024 * 1024;
+
+struct FetchResponse {
+    status: StatusCode,
+    location: Option<String>,
+    content_encoding: Option<String>,
+    body: Vec<u8>,
+}
+
+/// Fetch an HTML document, routing redirects through the same transport for every hop.
 pub async fn get(url: &str) -> Result<String, DefuddleError> {
-    let rustls_client = reqwest::Client::builder()
+    let broker_socket = std::env::var_os("KAGMUS_BROKER_SOCKET").map(PathBuf::from);
+    get_with_broker(url, broker_socket.as_deref()).await
+}
+
+pub(crate) async fn get_with_broker(
+    url: &str,
+    broker_socket: Option<&std::path::Path>,
+) -> Result<String, DefuddleError> {
+    let mut current = parse_fetch_url(url)?;
+
+    for redirect_count in 0..=MAX_REDIRECTS {
+        let response = fetch_once(&current, broker_socket).await?;
+
+        if response.status.is_redirection() {
+            let location = response.location.ok_or_else(|| {
+                DefuddleError::Fetch(format!("{} returned a redirect without Location", current))
+            })?;
+            if redirect_count == MAX_REDIRECTS {
+                return Err(DefuddleError::Fetch(format!(
+                    "redirect limit exceeded after {MAX_REDIRECTS} hops"
+                )));
+            }
+            let joined = current.join(&location).map_err(|error| {
+                DefuddleError::InvalidUrl(format!("redirect Location {location:?}: {error}"))
+            })?;
+            current = parse_fetch_url(joined.as_str())?;
+            continue;
+        }
+
+        if !response.status.is_success() {
+            return Err(DefuddleError::Fetch(format!(
+                "fetch {} failed with HTTP {}",
+                current, response.status
+            )));
+        }
+
+        let body = decode_body(response.content_encoding.as_deref(), response.body)?;
+        if body.len() as u64 > MAX_BODY_BYTES {
+            return Err(DefuddleError::Fetch(format!(
+                "response body limit of {MAX_BODY_BYTES} bytes exceeded"
+            )));
+        }
+        return Ok(String::from_utf8_lossy(&body).into_owned());
+    }
+
+    unreachable!("redirect loop returns or errors")
+}
+
+fn parse_fetch_url(url: &str) -> Result<Url, DefuddleError> {
+    let parsed = Url::parse(url).map_err(|error| DefuddleError::InvalidUrl(error.to_string()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(DefuddleError::InvalidUrl(format!(
+            "unsupported URL scheme {:?}",
+            parsed.scheme()
+        )));
+    }
+    if parsed.host_str().is_none() {
+        return Err(DefuddleError::InvalidUrl("URL has no host".to_owned()));
+    }
+    Ok(parsed)
+}
+
+async fn fetch_once(
+    url: &Url,
+    broker_socket: Option<&std::path::Path>,
+) -> Result<FetchResponse, DefuddleError> {
+    if let Some(socket) = broker_socket {
+        return fetch_via_broker(url, socket.to_owned()).await;
+    }
+
+    #[cfg(feature = "direct-fetch")]
+    {
+        fetch_direct(url).await
+    }
+
+    #[cfg(not(feature = "direct-fetch"))]
+    {
+        fetch_via_broker(url, PathBuf::from(DEFAULT_BROKER_SOCKET)).await
+    }
+}
+
+#[cfg(unix)]
+fn authority(url: &Url) -> Result<String, DefuddleError> {
+    let host = url
+        .host()
+        .ok_or_else(|| DefuddleError::InvalidUrl("URL has no host".to_owned()))?;
+    let authority = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    Ok(authority)
+}
+
+#[cfg(unix)]
+fn request_target(url: &Url) -> String {
+    url.path().to_owned()
+        + &url
+            .query()
+            .map(|query| format!("?{query}"))
+            .unwrap_or_default()
+}
+
+#[cfg(unix)]
+async fn fetch_via_broker(url: &Url, socket: PathBuf) -> Result<FetchResponse, DefuddleError> {
+    use bytes::Bytes;
+    use http_body_util::Empty;
+    use hyper::Request;
+    use hyper::client::conn::http1;
+    use hyper::header::{ACCEPT_ENCODING, HOST};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::UnixStream;
+
+    let stream = UnixStream::connect(&socket).await.map_err(|error| {
+        DefuddleError::Fetch(format!(
+            "Kagmus broker {} is unavailable: {error}",
+            socket.display()
+        ))
+    })?;
+    let io = TokioIo::new(stream);
+    let (mut sender, connection) = http1::handshake(io).await.map_err(|error| {
+        DefuddleError::Fetch(format!("Kagmus broker handshake for {url} failed: {error}"))
+    })?;
+    tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            tracing::debug!(%error, "Kagmus broker connection closed");
+        }
+    });
+
+    let request = Request::builder()
+        .method("GET")
+        .uri(request_target(url))
+        .header(HOST, authority(url)?)
+        .header(ACCEPT_ENCODING, "identity")
+        .body(Empty::<Bytes>::new())
+        .map_err(|error| {
+            DefuddleError::Fetch(format!("build broker request for {url}: {error}"))
+        })?;
+    let response = sender.send_request(request).await.map_err(|error| {
+        DefuddleError::Fetch(format!("broker request for {url} failed: {error}"))
+    })?;
+    collect_response(response).await
+}
+
+#[cfg(not(unix))]
+async fn fetch_via_broker(_url: &Url, socket: PathBuf) -> Result<FetchResponse, DefuddleError> {
+    Err(DefuddleError::Fetch(format!(
+        "Kagmus Unix broker {} is unsupported on this platform",
+        socket.display()
+    )))
+}
+
+#[cfg(unix)]
+async fn collect_response(
+    response: hyper::Response<hyper::body::Incoming>,
+) -> Result<FetchResponse, DefuddleError> {
+    use hyper::header::{CONTENT_ENCODING, LOCATION};
+
+    let status = response.status();
+    let location = response
+        .headers()
+        .get(LOCATION)
+        .map(|value| {
+            value.to_str().map(str::to_owned).map_err(|error| {
+                DefuddleError::Fetch(format!("invalid redirect Location header: {error}"))
+            })
+        })
+        .transpose()?;
+    let content_encoding = response
+        .headers()
+        .get(CONTENT_ENCODING)
+        .map(|value| {
+            value.to_str().map(str::to_owned).map_err(|error| {
+                DefuddleError::Fetch(format!("invalid Content-Encoding header: {error}"))
+            })
+        })
+        .transpose()?;
+
+    let mut body = Vec::new();
+    let mut incoming = response.into_body();
+    while let Some(frame) = incoming.frame().await {
+        let frame =
+            frame.map_err(|error| DefuddleError::Fetch(format!("read response body: {error}")))?;
+        if let Ok(chunk) = frame.into_data() {
+            if body.len() as u64 + chunk.len() as u64 > MAX_ENCODED_BODY_BYTES {
+                return Err(DefuddleError::Fetch(format!(
+                    "encoded response body limit of {MAX_ENCODED_BODY_BYTES} bytes exceeded"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+    }
+
+    Ok(FetchResponse {
+        status,
+        location,
+        content_encoding,
+        body,
+    })
+}
+
+#[cfg(feature = "direct-fetch")]
+async fn fetch_direct(url: &Url) -> Result<FetchResponse, DefuddleError> {
+    use reqwest::header::ACCEPT_ENCODING as REQWEST_ACCEPT_ENCODING;
+    use reqwest::redirect::Policy;
+
+    let host = url
+        .host_str()
+        .ok_or_else(|| DefuddleError::InvalidUrl("URL has no host".to_owned()))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| DefuddleError::InvalidUrl(format!("URL {} has no known port", url)))?;
+    let addresses = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|error| {
+            DefuddleError::Fetch(format!("resolve {host} for direct fetch: {error}"))
+        })?;
+    let mut selected = None;
+    let mut rejected = None;
+    for address in addresses {
+        match validate_resolved_address(address.ip()) {
+            Ok(()) => {
+                selected = Some(address);
+                break;
+            }
+            Err(error) => {
+                rejected.get_or_insert(error);
+            }
+        }
+    }
+    let address = selected.ok_or_else(|| {
+        rejected.unwrap_or_else(|| {
+            DefuddleError::Fetch(format!("direct fetch of {host} produced no addresses"))
+        })
+    })?;
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .resolve(host, address)
         .use_rustls_tls()
         .tls_built_in_native_certs(true)
         .tls_built_in_webpki_certs(true)
         .user_agent(
             "Mozilla/5.0 (compatible; defuddle-rs/0.1; +https://github.com/npiesco/defuddle-rs)",
         )
-        .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|e| DefuddleError::Fetch(format_reqwest_error("build rustls client", url, &e)))?;
+        .map_err(|error| DefuddleError::Fetch(format!("build direct client for {url}: {error}")))?;
+    let mut response = client
+        .get(url.clone())
+        .header(REQWEST_ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .map_err(|error| {
+            DefuddleError::Fetch(format!("direct request for {url} at {address}: {error}"))
+        })?;
+    let status = StatusCode::from_u16(response.status().as_u16())
+        .map_err(|error| DefuddleError::Fetch(format!("invalid response status: {error}")))?;
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .map(|value| {
+            value.to_str().map(str::to_owned).map_err(|error| {
+                DefuddleError::Fetch(format!("invalid redirect Location header: {error}"))
+            })
+        })
+        .transpose()?;
+    let content_encoding = response
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .map(|value| {
+            value.to_str().map(str::to_owned).map_err(|error| {
+                DefuddleError::Fetch(format!("invalid Content-Encoding header: {error}"))
+            })
+        })
+        .transpose()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        DefuddleError::Fetch(format!("read direct response body for {url}: {error}"))
+    })? {
+        if body.len() as u64 + chunk.len() as u64 > MAX_ENCODED_BODY_BYTES {
+            return Err(DefuddleError::Fetch(format!(
+                "encoded response body limit of {MAX_ENCODED_BODY_BYTES} bytes exceeded"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(FetchResponse {
+        status,
+        location,
+        content_encoding,
+        body,
+    })
+}
 
-    match fetch_with_client(&rustls_client, url).await {
-        Ok(html) => Ok(html),
-        Err(error) if should_retry_with_native_tls(&error) => {
-            let native_tls_client = reqwest::Client::builder()
-                .use_native_tls()
-                .user_agent(
-                    "Mozilla/5.0 (compatible; defuddle-rs/0.1; +https://github.com/npiesco/defuddle-rs)",
-                )
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .map_err(|native_error| {
-                    DefuddleError::Fetch(format!(
-                        "{}; fallback native-tls client also failed to build: {}",
-                        format_reqwest_error("send request", url, &error),
-                        format_reqwest_error("build native-tls client", url, &native_error)
-                    ))
-                })?;
-
-            match fetch_with_client(&native_tls_client, url).await {
-                Ok(html) => Ok(html),
-                Err(native_error) if should_retry_insecurely(&native_error) => {
-                    tracing::warn!(
-                        url,
-                        "TLS certificate verification failed with both rustls and native-tls; retrying insecurely"
-                    );
-
-                    let insecure_client = reqwest::Client::builder()
-                        .use_native_tls()
-                        .danger_accept_invalid_certs(true)
-                        .user_agent(
-                            "Mozilla/5.0 (compatible; defuddle-rs/0.1; +https://github.com/npiesco/defuddle-rs)",
-                        )
-                        .timeout(std::time::Duration::from_secs(30))
-                        .build()
-                        .map_err(|insecure_build_error| {
-                            DefuddleError::Fetch(format!(
-                                "{}; fallback via native-tls also failed: {}; insecure fallback client failed to build: {}",
-                                format_reqwest_error("send request", url, &error),
-                                format_reqwest_error("send request", url, &native_error),
-                                format_reqwest_error("build insecure client", url, &insecure_build_error)
-                            ))
-                        })?;
-
-                    fetch_with_client(&insecure_client, url)
-                        .await
-                        .map_err(|insecure_error| {
-                            DefuddleError::Fetch(format!(
-                                "{}; fallback via native-tls also failed: {}; insecure fallback also failed: {}",
-                                format_reqwest_error("send request", url, &error),
-                                format_reqwest_error("send request", url, &native_error),
-                                format_reqwest_error("send request", url, &insecure_error)
-                            ))
-                        })
-                }
-                Err(native_error) => Err(DefuddleError::Fetch(format!(
-                    "{}; fallback via native-tls also failed: {}",
-                    format_reqwest_error("send request", url, &error),
-                    format_reqwest_error("send request", url, &native_error)
-                ))),
+#[cfg(feature = "direct-fetch")]
+fn validate_resolved_address(address: IpAddr) -> Result<(), DefuddleError> {
+    let disallowed = match address {
+        IpAddr::V4(ip) => {
+            let octets = ip.octets();
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000)
+        }
+        IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                validate_resolved_address(IpAddr::V4(mapped)).is_err()
+            } else {
+                ip.is_loopback()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
             }
         }
-        Err(error) => Err(DefuddleError::Fetch(format_reqwest_error(
-            "send request",
-            url,
-            &error,
-        ))),
-    }
-}
-
-async fn fetch_with_client(client: &reqwest::Client, url: &str) -> Result<String, reqwest::Error> {
-    let response = client.get(url).send().await?.error_for_status()?;
-    response.text().await
-}
-
-fn should_retry_with_native_tls(error: &reqwest::Error) -> bool {
-    should_retry_insecurely(error)
-}
-
-fn should_retry_insecurely(error: &reqwest::Error) -> bool {
-    let message = format_reqwest_error("send request", "", error).to_ascii_lowercase();
-    error.is_connect()
-        && (message.contains("certificate")
-            || message.contains("unknownissuer")
-            || message.contains("unknown issuer")
-            || message.contains("tls"))
-}
-
-fn format_reqwest_error(action: &str, url: &str, error: &reqwest::Error) -> String {
-    let mut message = if url.is_empty() {
-        format!("{action} failed: {error}")
-    } else {
-        format!("{action} for url ({url}) failed: {error}")
     };
-    let mut source = error.source();
-
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
+    if disallowed {
+        let kind = if address.is_loopback() {
+            "loopback"
+        } else if matches!(
+            address,
+            IpAddr::V4(ip)
+                if ip.is_link_local()
+                    || (ip.octets()[0] == 100
+                        && (ip.octets()[1] & 0b1100_0000) == 0b0100_0000)
+        ) {
+            "link-local/CGNAT"
+        } else {
+            "local/private"
+        };
+        Err(DefuddleError::Fetch(format!(
+            "resolved {kind} address {address} is not allowed for direct fetch"
+        )))
+    } else {
+        Ok(())
     }
+}
 
-    message
+fn decode_body(content_encoding: Option<&str>, body: Vec<u8>) -> Result<Vec<u8>, DefuddleError> {
+    let normalized = content_encoding
+        .unwrap_or("identity")
+        .trim()
+        .to_ascii_lowercase();
+    let decoded = match normalized.as_str() {
+        "" | "identity" => body,
+        "gzip" => {
+            use std::io::Read;
+
+            let decoder = MultiGzDecoder::new(body.as_slice());
+            let mut decoded = Vec::new();
+            decoder
+                .take(MAX_BODY_BYTES + 1)
+                .read_to_end(&mut decoded)
+                .map_err(|error| {
+                    DefuddleError::Fetch(format!("decode gzip response body: {error}"))
+                })?;
+            decoded
+        }
+        other => {
+            return Err(DefuddleError::Fetch(format!(
+                "unsupported response Content-Encoding {other:?}"
+            )));
+        }
+    };
+    if decoded.len() as u64 > MAX_BODY_BYTES {
+        return Err(DefuddleError::Fetch(format!(
+            "response body limit of {MAX_BODY_BYTES} bytes exceeded"
+        )));
+    }
+    Ok(decoded)
 }

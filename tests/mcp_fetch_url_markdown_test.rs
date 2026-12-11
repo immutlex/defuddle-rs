@@ -1,11 +1,16 @@
+#![cfg(unix)]
+
 use std::error::Error;
+use std::path::{Path, PathBuf};
 
 use rmcp::{
     ClientHandler, ServiceExt,
     model::{CallToolRequestParams, ClientInfo},
 };
 use serde_json::json;
-use tempfile::tempdir;
+use tempfile::{TempDir, tempdir};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixListener;
 
 #[derive(Debug, Clone, Default)]
 struct DummyClient;
@@ -16,12 +21,19 @@ impl ClientHandler for DummyClient {
     }
 }
 
-async fn spawn_client_and_server()
--> Result<rmcp::service::RunningService<rmcp::RoleClient, DummyClient>, Box<dyn Error>> {
+async fn spawn_client_and_server_with_workspace_root(
+    workspace_root: Option<&Path>,
+    broker_socket: Option<&Path>,
+) -> Result<rmcp::service::RunningService<rmcp::RoleClient, DummyClient>, Box<dyn Error>> {
     let (server_transport, client_transport) = tokio::io::duplex(16 * 1024);
+    let workspace_root = workspace_root.map(Path::to_path_buf);
+    let broker_socket = broker_socket.map(Path::to_path_buf);
 
     tokio::spawn(async move {
-        let server = defuddle_rs::mcp::DefuddleMcpServer::new();
+        let server = defuddle_rs::mcp::DefuddleMcpServer::with_workspace_and_broker(
+            workspace_root,
+            broker_socket,
+        );
         let running = server
             .serve(server_transport)
             .await
@@ -32,15 +44,22 @@ async fn spawn_client_and_server()
     Ok(DummyClient.serve(client_transport).await?)
 }
 
-async fn spawn_fixture_server(fixture_name: &'static str) -> Result<String, Box<dyn Error>> {
+struct BrokerFixture {
+    url: String,
+    socket: PathBuf,
+    _dir: TempDir,
+}
+
+async fn spawn_fixture_server(fixture_name: &'static str) -> Result<BrokerFixture, Box<dyn Error>> {
+    let dir = tempdir()?;
+    let socket = dir.path().join("broker.sock");
     let path = format!(
         "{}/tests/fixtures/{fixture_name}",
         env!("CARGO_MANIFEST_DIR")
     );
     let html = std::fs::read_to_string(path).expect("fixture should load");
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
+    let listener = UnixListener::bind(&socket)?;
 
     tokio::spawn(async move {
         loop {
@@ -49,8 +68,6 @@ async fn spawn_fixture_server(fixture_name: &'static str) -> Result<String, Box<
             };
             let body = html.clone();
             tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
                 let mut buffer = [0_u8; 4096];
                 let _ = socket.read(&mut buffer).await;
                 let response = format!(
@@ -64,7 +81,11 @@ async fn spawn_fixture_server(fixture_name: &'static str) -> Result<String, Box<
         }
     });
 
-    Ok(format!("http://{address}/page"))
+    Ok(BrokerFixture {
+        url: "https://fixture.example/page".to_owned(),
+        socket,
+        _dir: dir,
+    })
 }
 
 fn first_text(result: &rmcp::model::CallToolResult) -> &str {
@@ -78,13 +99,13 @@ fn first_text(result: &rmcp::model::CallToolResult) -> &str {
 
 #[tokio::test]
 async fn fetch_url_markdown_returns_plain_text_not_json() -> Result<(), Box<dyn Error>> {
-    let client = spawn_client_and_server().await?;
-    let url = spawn_fixture_server("fasterthanlime.html").await?;
+    let fixture = spawn_fixture_server("fasterthanlime.html").await?;
+    let client = spawn_client_and_server_with_workspace_root(None, Some(&fixture.socket)).await?;
 
     let result = client
         .call_tool(
             CallToolRequestParams::new("fetch_url_markdown")
-                .with_arguments(json!({ "url": url }).as_object().unwrap().clone()),
+                .with_arguments(json!({ "url": fixture.url }).as_object().unwrap().clone()),
         )
         .await?;
 
@@ -98,6 +119,10 @@ async fn fetch_url_markdown_returns_plain_text_not_json() -> Result<(), Box<dyn 
 
     let text = first_text(&result);
     assert!(!text.is_empty(), "content_markdown must not be empty");
+    assert!(
+        text.starts_with("[untrusted external content]\n\n"),
+        "fetched markdown must be visibly marked external: {text}"
+    );
 
     // Must be plain markdown, not a JSON object literal
     assert!(
@@ -113,14 +138,14 @@ async fn fetch_url_markdown_returns_plain_text_not_json() -> Result<(), Box<dyn 
 
 #[tokio::test]
 async fn fetch_url_markdown_fits_inline_for_typical_article() -> Result<(), Box<dyn Error>> {
-    let client = spawn_client_and_server().await?;
     // rust_blog.html is a typical article-length page (~19 KB HTML)
-    let url = spawn_fixture_server("rust_blog.html").await?;
+    let fixture = spawn_fixture_server("rust_blog.html").await?;
+    let client = spawn_client_and_server_with_workspace_root(None, Some(&fixture.socket)).await?;
 
     let result = client
         .call_tool(
             CallToolRequestParams::new("fetch_url_markdown")
-                .with_arguments(json!({ "url": url }).as_object().unwrap().clone()),
+                .with_arguments(json!({ "url": fixture.url }).as_object().unwrap().clone()),
         )
         .await?;
 
@@ -139,16 +164,18 @@ async fn fetch_url_markdown_fits_inline_for_typical_article() -> Result<(), Box<
 #[tokio::test]
 async fn fetch_and_save_markdown_writes_file_and_returns_confirmation() -> Result<(), Box<dyn Error>>
 {
-    let client = spawn_client_and_server().await?;
-    let url = spawn_fixture_server("fasterthanlime.html").await?;
+    let fixture = spawn_fixture_server("fasterthanlime.html").await?;
     let dir = tempdir()?;
+    let client =
+        spawn_client_and_server_with_workspace_root(Some(dir.path()), Some(&fixture.socket))
+            .await?;
     let output_path = dir.path().join("out.md");
 
     let result = client
         .call_tool(
             CallToolRequestParams::new("fetch_and_save_markdown").with_arguments(
                 json!({
-                    "url": url,
+                    "url": fixture.url,
                     "output_path": output_path.to_str().unwrap()
                 })
                 .as_object()
@@ -175,6 +202,10 @@ async fn fetch_and_save_markdown_writes_file_and_returns_confirmation() -> Resul
         written.contains("id:"),
         "frontmatter must include id field for watcher registration"
     );
+    assert!(
+        written.contains("untrusted_external: true"),
+        "frontmatter must mark fetched content as untrusted"
+    );
     // Frontmatter block must close before the markdown body
     let after_open = &written[4..];
     assert!(
@@ -199,9 +230,11 @@ async fn fetch_and_save_markdown_writes_file_and_returns_confirmation() -> Resul
 
 #[tokio::test]
 async fn fetch_and_save_markdown_creates_missing_parent_dirs() -> Result<(), Box<dyn Error>> {
-    let client = spawn_client_and_server().await?;
-    let url = spawn_fixture_server("fasterthanlime.html").await?;
+    let fixture = spawn_fixture_server("fasterthanlime.html").await?;
     let dir = tempdir()?;
+    let client =
+        spawn_client_and_server_with_workspace_root(Some(dir.path()), Some(&fixture.socket))
+            .await?;
     // nested/deep does not exist — tool must create it
     let output_path = dir.path().join("nested").join("deep").join("out.md");
 
@@ -209,7 +242,7 @@ async fn fetch_and_save_markdown_creates_missing_parent_dirs() -> Result<(), Box
         .call_tool(
             CallToolRequestParams::new("fetch_and_save_markdown").with_arguments(
                 json!({
-                    "url": url,
+                    "url": fixture.url,
                     "output_path": output_path.to_str().unwrap()
                 })
                 .as_object()

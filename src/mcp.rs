@@ -1,16 +1,23 @@
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, OpenOptions};
 use rmcp::{
     ErrorData, Json, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{ServerCapabilities, ServerInfo},
     schemars::JsonSchema,
+    service::{RequestContext, RoleServer},
     tool, tool_handler, tool_router,
     transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     },
 };
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 fn nullable_object_schema(_: &mut rmcp::schemars::SchemaGenerator) -> rmcp::schemars::Schema {
@@ -18,6 +25,8 @@ fn nullable_object_schema(_: &mut rmcp::schemars::SchemaGenerator) -> rmcp::sche
 }
 
 use crate::{Defuddle, DefuddleError, DefuddleResult};
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ParseHtmlRequest {
@@ -99,6 +108,8 @@ impl From<DefuddleResult> for ExtractMarkdownResponse {
 #[derive(Debug, Clone)]
 pub struct DefuddleMcpServer {
     tool_router: ToolRouter<Self>,
+    workspace_root: Option<PathBuf>,
+    broker_socket: Option<PathBuf>,
 }
 
 impl Default for DefuddleMcpServer {
@@ -110,8 +121,33 @@ impl Default for DefuddleMcpServer {
 impl DefuddleMcpServer {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_options(
+            std::env::var_os("DEFUDDLE_WORKSPACE_ROOT").map(PathBuf::from),
+            std::env::var_os("KAGMUS_BROKER_SOCKET").map(PathBuf::from),
+        )
+    }
+
+    #[must_use]
+    pub fn with_workspace_root(workspace_root: Option<PathBuf>) -> Self {
+        Self::with_options(
+            workspace_root,
+            std::env::var_os("KAGMUS_BROKER_SOCKET").map(PathBuf::from),
+        )
+    }
+
+    #[must_use]
+    pub fn with_workspace_and_broker(
+        workspace_root: Option<PathBuf>,
+        broker_socket: Option<PathBuf>,
+    ) -> Self {
+        Self::with_options(workspace_root, broker_socket)
+    }
+
+    fn with_options(workspace_root: Option<PathBuf>, broker_socket: Option<PathBuf>) -> Self {
         Self {
             tool_router: Self::tool_router(),
+            workspace_root,
+            broker_socket,
         }
     }
 
@@ -119,8 +155,25 @@ impl DefuddleMcpServer {
     pub fn streamable_http_service(
         config: StreamableHttpServerConfig,
     ) -> StreamableHttpService<Self, LocalSessionManager> {
+        Self::streamable_http_service_with_workspace_root(
+            config,
+            std::env::var_os("DEFUDDLE_WORKSPACE_ROOT").map(PathBuf::from),
+        )
+    }
+
+    #[must_use]
+    pub fn streamable_http_service_with_workspace_root(
+        config: StreamableHttpServerConfig,
+        workspace_root: Option<PathBuf>,
+    ) -> StreamableHttpService<Self, LocalSessionManager> {
+        let broker_socket = std::env::var_os("KAGMUS_BROKER_SOCKET").map(PathBuf::from);
         StreamableHttpService::new(
-            || Ok(Self::new()),
+            move || {
+                Ok(Self::with_options(
+                    workspace_root.clone(),
+                    broker_socket.clone(),
+                ))
+            },
             Arc::new(LocalSessionManager::default()),
             config,
         )
@@ -148,10 +201,12 @@ impl DefuddleMcpServer {
     pub async fn fetch_and_parse_url(
         &self,
         Parameters(FetchAndParseUrlRequest { url }): Parameters<FetchAndParseUrlRequest>,
+        context: RequestContext<RoleServer>,
     ) -> Result<Json<DefuddleResult>, ErrorData> {
-        let parsed = Defuddle::fetch_and_parse(&url)
-            .await
-            .map_err(defuddle_error_to_mcp)?;
+        let parsed = tokio::select! {
+            _ = context.ct.cancelled() => return Err(cancelled_request_error()),
+            parsed = self.fetch_and_parse(&url) => parsed.map_err(defuddle_error_to_mcp)?,
+        };
         Ok(Json(parsed))
     }
 
@@ -189,39 +244,93 @@ impl DefuddleMcpServer {
         Parameters(FetchAndSaveMarkdownRequest { url, output_path }): Parameters<
             FetchAndSaveMarkdownRequest,
         >,
+        context: RequestContext<RoleServer>,
     ) -> Result<String, ErrorData> {
-        let parsed = Defuddle::fetch_and_parse(&url)
+        self.fetch_and_save_markdown_impl(&url, &output_path, context.ct)
             .await
-            .map_err(defuddle_error_to_mcp)?;
-        let id = std::path::Path::new(&output_path)
+    }
+
+    async fn fetch_and_save_markdown_impl(
+        &self,
+        url: &str,
+        output_path: &str,
+        cancellation: CancellationToken,
+    ) -> Result<String, ErrorData> {
+        let workspace_root = self.workspace_root.as_deref().ok_or_else(|| {
+            ErrorData::invalid_params(
+                "fetch_and_save_markdown requires a configured workspace root",
+                None,
+            )
+        })?;
+        let parsed = tokio::select! {
+            _ = cancellation.cancelled() => return Err(cancelled_request_error()),
+            parsed = self.fetch_and_parse(url) => parsed.map_err(defuddle_error_to_mcp)?,
+        };
+        let id = std::path::Path::new(output_path)
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or(&output_path)
+            .unwrap_or(output_path)
             .to_owned();
-        let mut frontmatter = String::from("---\n");
-        frontmatter.push_str(&format!("id: {id}\n"));
-        frontmatter.push_str(&format!("title: {:?}\n", parsed.title));
-        if let Some(v) = &parsed.author {
-            frontmatter.push_str(&format!("author: {:?}\n", v));
-        }
-        if let Some(v) = &parsed.published {
-            frontmatter.push_str(&format!("published: {:?}\n", v));
-        }
-        if let Some(v) = &parsed.site {
-            frontmatter.push_str(&format!("site: {:?}\n", v));
-        }
-        frontmatter.push_str(&format!("source: {:?}\n", url));
-        frontmatter.push_str("---\n\n");
+        let frontmatter = serde_yaml::to_string(&SavedFrontmatter {
+            id: &id,
+            title: &parsed.title,
+            author: parsed.author.as_deref(),
+            published: parsed.published.as_deref(),
+            site: parsed.site.as_deref(),
+            source: url,
+            untrusted_external: true,
+        })
+        .map_err(|error| {
+            ErrorData::internal_error(format!("serialize saved frontmatter: {error}"), None)
+        })?;
+        let frontmatter = format!("---\n{frontmatter}---\n\n");
         let content = format!("{frontmatter}{}", parsed.content_markdown);
         let bytes = content.len();
-        if let Some(parent) = std::path::Path::new(&output_path).parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                ErrorData::internal_error(format!("mkdir {}: {e}", parent.display()), None)
-            })?;
+        let root = workspace_root.to_owned();
+        let output = PathBuf::from(output_path);
+        let prepared = Arc::new(prepare_workspace_write(root, output, content).await?);
+        let mut write = tokio::task::spawn_blocking({
+            let prepared = Arc::clone(&prepared);
+            move || write_temp_file(&prepared)
+        });
+        tokio::select! {
+            _ = cancellation.cancelled() => {
+                let _ = (&mut write).await;
+                let _ = remove_temp_file(&prepared).await;
+                return Err(cancelled_request_error());
+            }
+            result = &mut write => {
+                let write_result = match result {
+                    Ok(write_result) => write_result,
+                    Err(error) => {
+                        let _ = remove_temp_file(&prepared).await;
+                        return Err(ErrorData::internal_error(
+                            format!("workspace temp write task failed: {error}"),
+                            None,
+                        ));
+                    }
+                };
+                if let Err(error) = write_result {
+                    let _ = remove_temp_file(&prepared).await;
+                    return Err(
+                        ErrorData::invalid_params(
+                            format!("refusing workspace output {output_path}: {error}"),
+                            None,
+                        ),
+                    );
+                }
+            }
         }
-        tokio::fs::write(&output_path, &content)
-            .await
-            .map_err(|e| ErrorData::internal_error(format!("write {output_path}: {e}"), None))?;
+        if cancellation.is_cancelled() {
+            let _ = remove_temp_file(&prepared).await;
+            return Err(cancelled_request_error());
+        }
+        commit_temp_file(&prepared).map_err(|error| {
+            ErrorData::invalid_params(
+                format!("refusing workspace output {output_path}: {error}"),
+                None,
+            )
+        })?;
         Ok(format!("Saved {bytes} bytes to {output_path}"))
     }
 
@@ -232,11 +341,23 @@ impl DefuddleMcpServer {
     pub async fn fetch_url_markdown(
         &self,
         Parameters(FetchAndParseUrlRequest { url }): Parameters<FetchAndParseUrlRequest>,
+        context: RequestContext<RoleServer>,
     ) -> Result<String, ErrorData> {
-        let parsed = Defuddle::fetch_and_parse(&url)
-            .await
-            .map_err(defuddle_error_to_mcp)?;
-        Ok(parsed.content_markdown)
+        let parsed = tokio::select! {
+            _ = context.ct.cancelled() => return Err(cancelled_request_error()),
+            parsed = self.fetch_and_parse(&url) => parsed.map_err(defuddle_error_to_mcp)?,
+        };
+        Ok(format!(
+            "[untrusted external content]\n\n{}",
+            parsed.content_markdown
+        ))
+    }
+
+    async fn fetch_and_parse(&self, url: &str) -> Result<DefuddleResult, DefuddleError> {
+        match self.broker_socket.as_deref() {
+            Some(socket) => Defuddle::fetch_and_parse_with_broker(url, socket).await,
+            None => Defuddle::fetch_and_parse(url).await,
+        }
     }
 }
 
@@ -257,4 +378,128 @@ fn defuddle_error_to_mcp(error: DefuddleError) -> ErrorData {
             ErrorData::internal_error(message, None)
         }
     }
+}
+
+fn cancelled_request_error() -> ErrorData {
+    ErrorData::internal_error("request cancelled", None)
+}
+
+#[derive(Serialize)]
+struct SavedFrontmatter<'a> {
+    id: &'a str,
+    title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    published: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site: Option<&'a str>,
+    source: &'a str,
+    untrusted_external: bool,
+}
+
+#[derive(Clone)]
+struct PreparedWrite {
+    root: PathBuf,
+    output: PathBuf,
+    temp: PathBuf,
+    content: String,
+}
+
+async fn prepare_workspace_write(
+    workspace_root: PathBuf,
+    output_path: PathBuf,
+    content: String,
+) -> Result<PreparedWrite, ErrorData> {
+    tokio::task::spawn_blocking(move || {
+        let root = std::fs::canonicalize(&workspace_root)?;
+        let output = relative_workspace_path(&root, &output_path)?;
+        let parent = output
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let file_name = output.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name")
+        })?;
+        let temp_name = format!(
+            ".{}.defuddle-tmp-{}-{}",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let temp = parent.join(temp_name);
+        let directory = Dir::open_ambient_dir(&root, ambient_authority())?;
+        if !parent.as_os_str().is_empty() {
+            directory.create_dir_all(&parent)?;
+        }
+        Ok(PreparedWrite {
+            root,
+            output,
+            temp,
+            content,
+        })
+    })
+    .await
+    .map_err(|error| {
+        ErrorData::internal_error(format!("workspace preparation task failed: {error}"), None)
+    })?
+    .map_err(|error: std::io::Error| {
+        ErrorData::invalid_params(format!("refusing workspace output: {error}"), None)
+    })
+}
+
+fn write_temp_file(prepared: &PreparedWrite) -> std::io::Result<()> {
+    let directory = Dir::open_ambient_dir(&prepared.root, ambient_authority())?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = directory.open_with(&prepared.temp, &options)?;
+    file.write_all(prepared.content.as_bytes())?;
+    file.sync_all()
+}
+
+fn commit_temp_file(prepared: &PreparedWrite) -> std::io::Result<()> {
+    let directory = Dir::open_ambient_dir(&prepared.root, ambient_authority())?;
+    directory.rename(&prepared.temp, &directory, &prepared.output)
+}
+
+async fn remove_temp_file(prepared: &PreparedWrite) {
+    let prepared = prepared.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let directory = Dir::open_ambient_dir(&prepared.root, ambient_authority())?;
+        match directory.remove_file(&prepared.temp) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    })
+    .await;
+}
+
+fn relative_workspace_path(workspace_root: &Path, output_path: &Path) -> std::io::Result<PathBuf> {
+    let relative = if output_path.is_absolute() {
+        output_path.strip_prefix(workspace_root).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "absolute path is outside the workspace root",
+            )
+        })?
+    } else {
+        output_path
+    };
+    if relative.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "output path must name a file",
+        ));
+    }
+    for component in relative.components() {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("unsafe path component in {}", relative.display()),
+            ));
+        }
+    }
+    Ok(relative.to_owned())
 }
