@@ -37,11 +37,14 @@ wasm-bindgen = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
-rmcp = { version = "=3.1.4", features = ["client", "server", "macros", "transport-io", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "=3.1.4", features = ["client", "server", "macros", "transport-io", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 tempfile = "3.27.0"
+flate2 = "1"
+serde_yaml = "*"
 
 [build-dependencies]
 uniffi = { version = "0.31.0", features = ["build"] }
 
 [features]
 default = []
+direct-fetch = []
