@@ -43,22 +43,39 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
     let options = HttpOptions::parse(args)?;
     let path = normalize_path(&options.path);
 
-    let config = StreamableHttpServerConfig::default()
+    let mut config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(!options.stateless)
         .with_json_response(options.json_response);
-    let service = match options.workspace_root.clone() {
+    if options.listen_stdin {
+        config = config.with_sse_keep_alive(None);
+    }
+    let service = match options.workspace_root {
         Some(root) => {
             DefuddleMcpServer::streamable_http_service_with_workspace_root(config, Some(root))
         }
         None => DefuddleMcpServer::streamable_http_service(config),
     };
     let router = Router::new().nest_service(&path, service);
-    let listener = tokio::net::TcpListener::bind(&options.bind).await?;
+    if options.listen_stdin {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd;
+            use std::os::unix::net::UnixListener;
 
-    eprintln!(
-        "defuddle-mcp serving streamable HTTP on http://{}{}",
-        options.bind, path
-    );
+            let listener = UnixListener::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+            listener.local_addr()?;
+            listener.set_nonblocking(true)?;
+            axum::serve(tokio::net::UnixListener::from_std(listener)?, router).await?;
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        return Err("Unix socket activation is unsupported on this platform".into());
+    }
+
+    let bind = options.bind.as_deref().unwrap_or(DEFAULT_BIND);
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+
+    eprintln!("defuddle-mcp serving streamable HTTP on http://{bind}{path}");
 
     axum::serve(listener, router).await?;
     Ok(())
@@ -66,7 +83,8 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
 
 #[derive(Debug, Clone)]
 struct HttpOptions {
-    bind: String,
+    bind: Option<String>,
+    listen_stdin: bool,
     path: String,
     workspace_root: Option<PathBuf>,
     stateless: bool,
@@ -76,7 +94,8 @@ struct HttpOptions {
 impl Default for HttpOptions {
     fn default() -> Self {
         Self {
-            bind: DEFAULT_BIND.to_string(),
+            bind: None,
+            listen_stdin: false,
             path: DEFAULT_PATH.to_string(),
             workspace_root: None,
             stateless: false,
@@ -91,7 +110,8 @@ impl HttpOptions {
 
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--bind" => options.bind = expect_value(&mut args, "--bind")?,
+                "--bind" => options.bind = Some(expect_value(&mut args, "--bind")?),
+                "--listen-stdin" => options.listen_stdin = true,
                 "--path" => options.path = expect_value(&mut args, "--path")?,
                 "--workspace-root" => {
                     options.workspace_root =
@@ -109,6 +129,9 @@ impl HttpOptions {
             }
         }
 
+        if options.listen_stdin && options.bind.is_some() {
+            return Err("--listen-stdin cannot be combined with --bind".into());
+        }
         if options.json_response && !options.stateless {
             return Err("--json-response requires --stateless".into());
         }
@@ -161,9 +184,9 @@ fn normalize_path(path: &str) -> String {
 fn print_help() {
     eprintln!(
         "defuddle-mcp\n\n\
-Usage:\n  defuddle-mcp [stdio]\n  defuddle-mcp http [--bind ADDR] [--path PATH] [--stateless --json-response]\n\n\
+Usage:\n  defuddle-mcp [stdio]\n  defuddle-mcp http [--bind ADDR | --listen-stdin] [--path PATH] [--stateless --json-response]\n\n\
 Modes:\n  stdio   Run the MCP server over stdio (default)\n  http    Run the MCP server over streamable HTTP\n\n\
 Options:\n  --workspace-root DIR  Confine fetch_and_save_markdown below this directory\n\n\
-HTTP options:\n  --bind ADDR         Listen address (default: {DEFAULT_BIND})\n  --path PATH         HTTP mount path (default: {DEFAULT_PATH})\n  --stateless         Disable sessionful HTTP mode\n  --json-response     Return application/json in stateless mode\n"
+HTTP options:\n  --bind ADDR         Listen address (default: {DEFAULT_BIND})\n  --listen-stdin      Serve an inherited Unix listening socket on stdin\n  --path PATH         HTTP mount path (default: {DEFAULT_PATH})\n  --stateless         Disable sessionful HTTP mode\n  --json-response     Return application/json in stateless mode\n"
     );
 }
