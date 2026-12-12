@@ -46,3 +46,38 @@ async fn streamable_http_server_lists_defuddle_tools() -> Result<(), Box<dyn Err
     let _ = handle.await;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inherited_unix_listener_serves_mcp() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("defuddle.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let fd: OwnedFd = listener.into();
+    let mut socket = tokio::net::UnixStream::connect(&path).await.unwrap();
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_defuddle-mcp"))
+        .args(["http", "--listen-stdin", "--stateless", "--json-response"])
+        .stdin(Stdio::from(fd))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#;
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len(),
+    );
+    let mut response = String::new();
+    let write = socket.write_all(request.as_bytes()).await;
+    let read = socket.read_to_string(&mut response).await;
+    assert!(
+        response.starts_with("HTTP/1.1 200 OK") && response.contains("\"serverInfo\""),
+        "MCP initialize must succeed on the inherited Unix listener: write={write:?}, read={read:?}, response={response:?}",
+    );
+    drop(child);
+}
