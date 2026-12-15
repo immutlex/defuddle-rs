@@ -186,9 +186,25 @@ async fn mcp_lists_expected_defuddle_tools() -> Result<(), Box<dyn Error>> {
             "fetch_and_save_markdown".to_string(),
             "fetch_url_markdown".to_string(),
             "parse_html".to_string(),
+            "search".to_string(),
         ])
     );
 
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_rejects_a_blank_query() -> Result<(), Box<dyn Error>> {
+    let client = spawn_client_and_server().await?;
+    let error =
+        client
+            .call_tool(CallToolRequestParams::new("search").with_arguments(
+                serde_json::Map::from_iter([("query".into(), json!("  \t"))]),
+            ))
+            .await
+            .expect_err("search must reject a blank query");
+    assert!(error.to_string().contains("search query must not be empty"));
     client.cancel().await?;
     Ok(())
 }

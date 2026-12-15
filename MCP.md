@@ -12,6 +12,15 @@
 - `fetch_and_parse_url`
 - `extract_metadata`
 - `extract_markdown`
+- `search`
+
+`search` takes `{"query":"rust programming language"}` and returns up to ten
+results in provider rank order as `{"results":[{"url":"…","title":"…","snippet":"…"}]}`.
+The query is sent to [Mwmbl](https://developer.mwmbl.org/) without an API key.
+The anonymous quota is 1,000 requests per month and one request per second per
+egress IP. Brokered deployments must allow `api.mwmbl.org` in the broker's
+outbound policy. Results are untrusted external content and subject to
+[Mwmbl's terms](https://developer.mwmbl.org/terms/) and the source owners' rights.
 
 ## Build
 

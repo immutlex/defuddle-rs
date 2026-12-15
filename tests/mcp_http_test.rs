@@ -40,6 +40,7 @@ async fn streamable_http_server_lists_defuddle_tools() -> Result<(), Box<dyn Err
 
     assert!(tools.iter().any(|tool| tool.name == "parse_html"));
     assert!(tools.iter().any(|tool| tool.name == "extract_markdown"));
+    assert!(tools.iter().any(|tool| tool.name == "search"));
 
     client.cancel().await?;
     handle.abort();
