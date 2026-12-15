@@ -39,6 +39,7 @@ mod inherited {
     struct Session {
         socket: PathBuf,
         id: Option<String>,
+        next_request: u64,
     }
 
     impl Session {
@@ -60,12 +61,9 @@ mod inherited {
                 .await?)
         }
 
-        async fn rpc(
-            &mut self,
-            id: u64,
-            method: &str,
-            params: Value,
-        ) -> Result<Value, Box<dyn Error>> {
+        async fn rpc(&mut self, method: &str, params: Value) -> Result<Value, Box<dyn Error>> {
+            self.next_request += 1;
+            let id = self.next_request;
             let mut response = self
                 .post(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
                 .await?;
@@ -96,7 +94,6 @@ mod inherited {
 
         async fn search(&mut self, arguments: Value) -> Result<Value, Box<dyn Error>> {
             self.rpc(
-                3,
                 "tools/call",
                 json!({"name": "search_saved", "arguments": arguments}),
             )
@@ -114,7 +111,7 @@ mod inherited {
             "pages/primary.md",
             "Café orbital: guide",
             &format!(
-                "{}The CAFÉ orbital observatory.{}",
+                "# Ignored heading\n{}The CAFÉ orbital observatory.{}",
                 "unrelated ".repeat(120),
                 " distant".repeat(120)
             ),
@@ -142,6 +139,7 @@ mod inherited {
         let mut session = Session {
             socket: parent.path().join("defuddle.sock"),
             id: None,
+            next_request: 0,
         };
         let fd: OwnedFd = std::os::unix::net::UnixListener::bind(&session.socket)?.into();
         let _child = binary()
@@ -150,7 +148,7 @@ mod inherited {
             .env("DEFUDDLE_WORKSPACE_ROOT", &outside)
             .stdin(Stdio::from(fd))
             .spawn()?;
-        let init = session.rpc(1, "initialize", json!({
+        let init = session.rpc("initialize", json!({
             "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}
         })).await?;
         assert!(init["result"]["serverInfo"].is_object(), "{init}");
@@ -159,7 +157,7 @@ mod inherited {
             .await?;
         assert_eq!(ack.status(), StatusCode::ACCEPTED);
 
-        let listed = session.rpc(2, "tools/list", json!({})).await?;
+        let listed = session.rpc("tools/list", json!({})).await?;
         let tool = listed["result"]["tools"]
             .as_array()
             .unwrap()
@@ -176,10 +174,10 @@ mod inherited {
             .iter()
             .map(|hit| hit["path"].as_str().unwrap())
             .collect();
-        assert_eq!(paths, ["pages/primary.md", "a.md", "z.md", "loose.md"]);
+        assert_eq!(paths, ["pages/primary.md", "a.md", "loose.md", "z.md"]);
         assert_eq!(results[0]["title"], "Café orbital: guide");
         assert_eq!(results[1]["title"], "Observation notes");
-        assert_eq!(results[3]["title"], "loose");
+        assert_eq!(results[2]["title"], "loose");
         let snippet = results[0]["snippet"].as_str().unwrap();
         assert!(snippet.contains("CAFÉ orbital observatory"));
         assert!(snippet.chars().count() <= 240);
@@ -208,6 +206,20 @@ mod inherited {
                 response["result"]["isError"] == true || response["error"].is_object(),
                 "{response}"
             );
+        }
+        for index in 0..51 {
+            std::fs::write(root.join(format!("quota-{index:02}.md")), "capacity")?;
+        }
+        for (arguments, count) in [
+            (json!({"query": "quota"}), 10),
+            (json!({"query": "quota", "limit": 50}), 50),
+        ] {
+            let response = session.search(arguments).await?;
+            let results = response["result"]["structuredContent"]["results"]
+                .as_array()
+                .unwrap();
+            assert_eq!(results.len(), count);
+            assert_eq!(results[0]["snippet"], "quota-00");
         }
         Ok(())
     }

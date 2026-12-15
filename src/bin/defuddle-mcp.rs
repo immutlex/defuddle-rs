@@ -186,7 +186,7 @@ fn print_help() {
         "defuddle-mcp\n\n\
 Usage:\n  defuddle-mcp [stdio]\n  defuddle-mcp http [--bind ADDR | --listen-stdin] [--path PATH] [--stateless --json-response]\n\n\
 Modes:\n  stdio   Run the MCP server over stdio (default)\n  http    Run the MCP server over streamable HTTP\n\n\
-Options:\n  --workspace-root DIR  Confine fetch_and_save_markdown below this directory\n\n\
+Options:\n  --workspace-root DIR  Confine fetch_and_save_markdown and search_saved below this directory\n\n\
 HTTP options:\n  --bind ADDR         Listen address (default: {DEFAULT_BIND})\n  --listen-stdin      Serve an inherited Unix listening socket on stdin\n  --path PATH         HTTP mount path (default: {DEFAULT_PATH})\n  --stateless         Disable sessionful HTTP mode\n  --json-response     Return application/json in stateless mode\n"
     );
 }

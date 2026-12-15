@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+mod saved_search;
+pub use saved_search::{SearchSavedRequest, SearchSavedResponse};
+
 fn nullable_object_schema(_: &mut rmcp::schemars::SchemaGenerator) -> rmcp::schemars::Schema {
     schemars::json_schema!({"anyOf": [{"type": "object", "additionalProperties": {}}, {"type": "null"}]})
 }
@@ -151,6 +154,12 @@ impl DefuddleMcpServer {
         }
     }
 
+    fn workspace_root(&self, tool: &str) -> Result<&Path, ErrorData> {
+        self.workspace_root.as_deref().ok_or_else(|| {
+            ErrorData::invalid_params(format!("{tool} requires a configured workspace root"), None)
+        })
+    }
+
     #[must_use]
     pub fn streamable_http_service(
         config: StreamableHttpServerConfig,
@@ -256,12 +265,7 @@ impl DefuddleMcpServer {
         output_path: &str,
         cancellation: CancellationToken,
     ) -> Result<String, ErrorData> {
-        let workspace_root = self.workspace_root.as_deref().ok_or_else(|| {
-            ErrorData::invalid_params(
-                "fetch_and_save_markdown requires a configured workspace root",
-                None,
-            )
-        })?;
+        let workspace_root = self.workspace_root("fetch_and_save_markdown")?;
         let parsed = tokio::select! {
             _ = cancellation.cancelled() => return Err(cancelled_request_error()),
             parsed = self.fetch_and_parse(url) => parsed.map_err(defuddle_error_to_mcp)?,
@@ -332,6 +336,26 @@ impl DefuddleMcpServer {
             )
         })?;
         Ok(format!("Saved {bytes} bytes to {output_path}"))
+    }
+
+    #[tool(
+        name = "search_saved",
+        description = "Search saved Markdown under the configured workspace root and return ranked workspace-relative paths, titles, and snippets."
+    )]
+    pub async fn search_saved(
+        &self,
+        Parameters(request): Parameters<SearchSavedRequest>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<SearchSavedResponse>, ErrorData> {
+        let search = saved_search::Search::new(request)?;
+        let root = self.workspace_root("search_saved")?.to_owned();
+        let cancellation = context.ct;
+        tokio::task::spawn_blocking(move || search.run(&root, &cancellation))
+            .await
+            .map_err(|error| {
+                ErrorData::internal_error(format!("workspace search task failed: {error}"), None)
+            })?
+            .map(Json)
     }
 
     #[tool(
@@ -406,13 +430,19 @@ struct PreparedWrite {
     content: String,
 }
 
+fn open_workspace_root(workspace_root: &Path) -> std::io::Result<(PathBuf, Dir)> {
+    let root = std::fs::canonicalize(workspace_root)?;
+    let directory = Dir::open_ambient_dir(&root, ambient_authority())?;
+    Ok((root, directory))
+}
+
 async fn prepare_workspace_write(
     workspace_root: PathBuf,
     output_path: PathBuf,
     content: String,
 ) -> Result<PreparedWrite, ErrorData> {
     tokio::task::spawn_blocking(move || {
-        let root = std::fs::canonicalize(&workspace_root)?;
+        let (root, directory) = open_workspace_root(&workspace_root)?;
         let output = relative_workspace_path(&root, &output_path)?;
         let parent = output
             .parent()
@@ -429,7 +459,6 @@ async fn prepare_workspace_write(
             TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
         );
         let temp = parent.join(temp_name);
-        let directory = Dir::open_ambient_dir(&root, ambient_authority())?;
         if !parent.as_os_str().is_empty() {
             directory.create_dir_all(&parent)?;
         }

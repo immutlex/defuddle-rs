@@ -12,6 +12,16 @@
 - `fetch_and_parse_url`
 - `extract_metadata`
 - `extract_markdown`
+- `fetch_url_markdown`
+- `fetch_and_save_markdown`
+- `search_saved`
+
+`search_saved` searches Markdown recursively under the same workspace root as
+`fetch_and_save_markdown` (`--workspace-root DIR` or `DEFUDDLE_WORKSPACE_ROOT`).
+Pass `{"query":"example domain","limit":10}`; `limit` is optional (1–50, default
+10). The response contains a `results` array of ranked `{path, title, snippet}`
+objects. Paths are workspace-relative. Search skips symlinks and files larger
+than 1 MiB. No matches returns an empty `results` array.
 
 ## Build
 
