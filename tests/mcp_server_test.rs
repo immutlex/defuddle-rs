@@ -186,6 +186,7 @@ async fn mcp_lists_expected_defuddle_tools() -> Result<(), Box<dyn Error>> {
             "fetch_and_save_markdown".to_string(),
             "fetch_url_markdown".to_string(),
             "parse_html".to_string(),
+            "search_saved".to_string(),
         ])
     );
 
