@@ -62,7 +62,9 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
             use std::os::fd::AsFd;
             use std::os::unix::net::UnixListener;
 
-            let listener = UnixListener::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+            let fd = std::io::stdin().as_fd().try_clone_to_owned()?;
+            validate_inherited_listener(&fd)?;
+            let listener = UnixListener::from(fd);
             listener.local_addr()?;
             listener.set_nonblocking(true)?;
             axum::serve(tokio::net::UnixListener::from_std(listener)?, router).await?;
@@ -78,6 +80,50 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
     eprintln!("defuddle-mcp serving streamable HTTP on http://{bind}{path}");
 
     axum::serve(listener, router).await?;
+    Ok(())
+}
+
+/// Refuse an inherited stdin that is not a listening stream socket. Without this, a
+/// connected, datagram or never-listened socket makes `accept` fail forever while the
+/// server looks healthy.
+#[cfg(unix)]
+fn validate_inherited_listener(fd: &std::os::fd::OwnedFd) -> Result<(), Box<dyn Error>> {
+    use std::os::fd::AsRawFd;
+
+    let socket_option = |name: libc::c_int| -> std::io::Result<libc::c_int> {
+        let mut value: libc::c_int = 0;
+        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `fd` is an open descriptor owned for the duration of the call, and
+        // `value`/`length` describe a writable buffer of exactly one c_int.
+        let result = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                name,
+                (&raw mut value).cast(),
+                &mut length,
+            )
+        };
+        if result == 0 {
+            Ok(value)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+
+    let socket_type = socket_option(libc::SO_TYPE)
+        .map_err(|error| format!("--listen-stdin: stdin is not a socket: {error}"))?;
+    if socket_type != libc::SOCK_STREAM {
+        return Err(format!(
+            "--listen-stdin: stdin is not a stream socket (SO_TYPE={socket_type}); expected a listening Unix stream socket"
+        )
+        .into());
+    }
+    let accepting = socket_option(libc::SO_ACCEPTCONN)
+        .map_err(|error| format!("--listen-stdin: cannot read SO_ACCEPTCONN on stdin: {error}"))?;
+    if accepting == 0 {
+        return Err("--listen-stdin: stdin socket is not listening (SO_ACCEPTCONN=0); expected a listening Unix stream socket".into());
+    }
     Ok(())
 }
 

@@ -44,6 +44,12 @@ jobs:
       - name: Run MCP integration tests
         run: cargo test --test mcp_server_test --test mcp_http_test
 
+      - name: Run full test suite (default features, direct-fetch)
+        run: cargo test --workspace --locked
+
+      - name: Run full test suite (broker-only, --no-default-features)
+        run: cargo test --workspace --locked --no-default-features
+
       - name: Build release MCP binary
         run: cargo build --release --bin defuddle-mcp
 

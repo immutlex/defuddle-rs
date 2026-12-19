@@ -54,19 +54,24 @@ async fn inherited_unix_listener_serves_mcp() {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixListener;
     use std::process::Stdio;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("defuddle.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let fd: OwnedFd = listener.into();
     let mut socket = tokio::net::UnixStream::connect(&path).await.unwrap();
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_defuddle-mcp"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_defuddle-mcp"))
         .args(["http", "--listen-stdin", "--stateless", "--json-response"])
         .stdin(Stdio::from(fd))
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    // The inherited-listener mode is silent on stderr. Any stderr line (for example the
+    // TCP fallback's "serving ... on http://") or stderr EOF (the child exited) means the
+    // inherited listener is not being served, so fail on that event instead of hanging.
+    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
 
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#;
     let request = format!(
@@ -74,11 +79,75 @@ async fn inherited_unix_listener_serves_mcp() {
         body.len(),
     );
     let mut response = String::new();
-    let write = socket.write_all(request.as_bytes()).await;
-    let read = socket.read_to_string(&mut response).await;
+    let (write, read) = tokio::select! {
+        line = stderr.next_line() => panic!(
+            "defuddle-mcp did not serve the inherited Unix listener; stderr: {line:?}"
+        ),
+        exchange = async {
+            let write = socket.write_all(request.as_bytes()).await;
+            let read = socket.read_to_string(&mut response).await;
+            (write, read)
+        } => exchange,
+    };
     assert!(
         response.starts_with("HTTP/1.1 200 OK") && response.contains("\"serverInfo\""),
         "MCP initialize must succeed on the inherited Unix listener: write={write:?}, read={read:?}, response={response:?}",
     );
     drop(child);
+}
+
+/// Spawn `http --listen-stdin` on `fd` and assert on events only: the first stderr line
+/// must be the refusal, and the child must then exit unsuccessfully. A server that
+/// accepted the socket (or fell back to TCP and announced itself) fails the assertion.
+#[cfg(unix)]
+async fn listen_stdin_rejects(fd: std::os::fd::OwnedFd, expected: &str) {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_defuddle-mcp"))
+        .args(["http", "--listen-stdin", "--stateless", "--json-response"])
+        .stdin(Stdio::from(fd))
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+    let first = stderr.next_line().await.unwrap();
+    assert!(
+        first.as_deref().is_some_and(|line| line.contains(expected)),
+        "--listen-stdin must refuse this socket and explain why ({expected:?}); first stderr line: {first:?}"
+    );
+    let status = child.wait().await.unwrap();
+    assert!(
+        !status.success(),
+        "--listen-stdin must exit unsuccessfully: {status}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn listen_stdin_refuses_a_connected_unix_stream() {
+    let (server_end, _client_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    listen_stdin_rejects(server_end.into(), "SO_ACCEPTCONN=0").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn listen_stdin_refuses_a_unix_datagram_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = std::os::unix::net::UnixDatagram::bind(dir.path().join("dgram.sock")).unwrap();
+    listen_stdin_rejects(socket.into(), "not a stream socket").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn listen_stdin_refuses_a_bound_but_not_listening_unix_stream() {
+    use std::os::fd::AsFd;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = tokio::net::UnixSocket::new_stream().unwrap();
+    socket.bind(dir.path().join("unlistened.sock")).unwrap();
+    let fd = socket.as_fd().try_clone_to_owned().unwrap();
+    drop(socket);
+    listen_stdin_rejects(fd, "SO_ACCEPTCONN=0").await;
 }

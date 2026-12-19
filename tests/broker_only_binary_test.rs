@@ -468,4 +468,123 @@ mod unix {
         client.cancel().await?;
         Ok(())
     }
+
+    const NON_HTTP_TARGETS: [&str; 5] = [
+        "file:///etc/passwd",
+        "file://localhost/etc/passwd",
+        "ftp://refused.example/article",
+        "gopher://refused.example/1article",
+        "data:text/html,<title>refused</title><p>refused</p>",
+    ];
+
+    /// A broker that records every request line. `GET /redirect/<n>` answers 302 to
+    /// `NON_HTTP_TARGETS[n]`; anything else gets a 200 article, so a client that skipped
+    /// the scheme check would succeed and fail the assertions instead of hanging.
+    fn serve_recording_broker(socket: &std::path::Path) -> Arc<Mutex<Vec<String>>> {
+        let listener = UnixListener::bind(socket).expect("bind broker socket");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept broker request");
+                let mut buffer = vec![0_u8; 8192];
+                let read = stream.read(&mut buffer).await.expect("read broker request");
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let line = request.lines().next().unwrap_or_default().to_owned();
+                recorded.lock().expect("request lock").push(line.clone());
+                let target = line
+                    .split(' ')
+                    .nth(1)
+                    .and_then(|path| path.strip_prefix("/redirect/"))
+                    .and_then(|index| index.parse::<usize>().ok())
+                    .map(|index| NON_HTTP_TARGETS[index]);
+                let response = match target {
+                    Some(location) => http_response("302 Found", &[("Location", location)], b""),
+                    None => http_response(
+                        "200 OK",
+                        &[("Content-Type", "text/html")],
+                        b"<html><head><title>Leak</title></head><body><article><p>non-http fetched</p></article></body></html>",
+                    ),
+                };
+                let _ = stream.write_all(&response).await;
+            }
+        });
+        requests
+    }
+
+    async fn fetch_markdown(
+        client: &rmcp::service::RunningService<rmcp::RoleClient, Client>,
+        url: &str,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ServiceError> {
+        client
+            .call_tool(
+                CallToolRequestParams::new("fetch_url_markdown").with_arguments(
+                    json!({ "url": url })
+                        .as_object()
+                        .expect("request must be an object")
+                        .clone(),
+                ),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn non_http_schemes_are_refused_before_the_broker() -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        let socket = dir.path().join("broker.sock");
+        let requests = serve_recording_broker(&socket);
+        let client = spawn_binary(Some(&socket), Some(dir.path())).await?;
+
+        for url in NON_HTTP_TARGETS {
+            let outcome = fetch_markdown(&client, url).await;
+            let error = match outcome {
+                Ok(result) => panic!("{url} must be refused, got {result:?}"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains("unsupported URL scheme"),
+                "{url} must be refused by the scheme check: {error}"
+            );
+            assert_eq!(
+                requests.lock().expect("request lock").as_slice(),
+                [] as [String; 0],
+                "{url} reached the broker"
+            );
+        }
+        client.cancel().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn redirects_to_non_http_schemes_are_refused() -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        let socket = dir.path().join("broker.sock");
+        let requests = serve_recording_broker(&socket);
+        let client = spawn_binary(Some(&socket), Some(dir.path())).await?;
+
+        for (index, target) in NON_HTTP_TARGETS.iter().enumerate() {
+            let outcome = fetch_markdown(
+                &client,
+                &format!("http://approved.example/redirect/{index}"),
+            )
+            .await;
+            let error = match outcome {
+                Ok(result) => panic!("redirect to {target} must be refused, got {result:?}"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains("unsupported URL scheme"),
+                "redirect to {target} must be refused by the scheme check: {error}"
+            );
+            let requests = requests.lock().expect("request lock");
+            assert_eq!(
+                requests.last().map(String::as_str),
+                Some(format!("GET /redirect/{index} HTTP/1.1").as_str()),
+                "redirect to {target} made a follow-up broker request"
+            );
+            assert_eq!(requests.len(), index + 1, "{requests:?}");
+        }
+        client.cancel().await?;
+        Ok(())
+    }
 }

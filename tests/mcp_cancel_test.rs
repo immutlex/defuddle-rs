@@ -47,9 +47,10 @@ async fn cancelled_fetch_closes_the_broker_stream() -> Result<(), Box<dyn Error>
     let workspace = dir.path().join("workspace");
     std::fs::create_dir(&workspace)?;
     let broker_accepted = Arc::new(Notify::new());
-    let broker_closed = Arc::new(Notify::new());
+    let broker_release = Arc::new(Notify::new());
     let accepted = Arc::clone(&broker_accepted);
-    let closed = Arc::clone(&broker_closed);
+    let release = Arc::clone(&broker_release);
+    let (delivered_tx, delivered) = tokio::sync::oneshot::channel();
     let listener = UnixListener::bind(&socket)?;
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.expect("accept broker connection");
@@ -61,14 +62,18 @@ async fn cancelled_fetch_closes_the_broker_stream() -> Result<(), Box<dyn Error>
         assert!(read > 0);
         accepted.notify_one();
 
-        let mut buffer = [0_u8; 1024];
-        loop {
-            let read = stream.read(&mut buffer).await.expect("observe broker EOF");
-            if read == 0 {
-                closed.notify_one();
-                break;
-            }
-        }
+        // Answer with a body far larger than the socket buffer. A server that honoured
+        // the cancellation dropped the stream unread, so the write fails (EPIPE or
+        // ECONNRESET). A server that disregarded it keeps reading, so the write completes.
+        release.notified().await;
+        let body = vec![b'a'; 8 * 1024 * 1024];
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(&body);
+        let _ = delivered_tx.send(stream.write_all(&response).await);
     });
 
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_defuddle-mcp"))
@@ -78,6 +83,7 @@ async fn cancelled_fetch_closes_the_broker_stream() -> Result<(), Box<dyn Error>
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()?;
     let mut stdin = child.stdin.take().expect("child stdin");
     let stdout = child.stdout.take().expect("child stdout");
@@ -152,7 +158,12 @@ async fn cancelled_fetch_closes_the_broker_stream() -> Result<(), Box<dyn Error>
     let seen = read_until_id(&mut stdout, 3).await?;
     assert!(seen.contains(&3));
     assert!(!seen.contains(&2), "cancelled call received a response");
-    broker_closed.notified().await;
+    broker_release.notify_one();
+    let delivered = delivered.await?;
+    assert!(
+        delivered.is_err(),
+        "cancelled fetch kept the broker stream open and read the whole response"
+    );
 
     drop(stdin);
     let status = child.wait().await?;

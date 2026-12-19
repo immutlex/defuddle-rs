@@ -368,6 +368,7 @@ impl DefuddleMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<String, ErrorData> {
         let parsed = tokio::select! {
+            biased;
             _ = context.ct.cancelled() => return Err(cancelled_request_error()),
             parsed = self.fetch_and_parse(&url) => parsed.map_err(defuddle_error_to_mcp)?,
         };

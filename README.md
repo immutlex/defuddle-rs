@@ -185,8 +185,14 @@ Build and test:
 
 ```bash
 cargo build --release
-cargo test
+cargo test --workspace --locked
+cargo test --workspace --locked --no-default-features
 ```
+
+Both test runs are required. The default build enables the standalone `direct-fetch`
+feature, which compiles out the broker-only security tests
+(`tests/broker_only_binary_test.rs`, `tests/mcp_cancel_test.rs`). Those tests run only
+under `--no-default-features`, the broker-only build that embedders ship.
 
 ### 2. MCP Server
 

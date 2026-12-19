@@ -142,15 +142,26 @@ mod inherited {
             next_request: 0,
         };
         let fd: OwnedFd = std::os::unix::net::UnixListener::bind(&session.socket)?.into();
-        let _child = binary()
+        let mut child = binary()
             .args(["http", "--listen-stdin", "--workspace-root"])
             .arg(&root)
             .env("DEFUDDLE_WORKSPACE_ROOT", &outside)
             .stdin(Stdio::from(fd))
+            .stderr(Stdio::piped())
             .spawn()?;
-        let init = session.rpc("initialize", json!({
-            "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}
-        })).await?;
+        // The inherited-listener mode is silent on stderr: a stderr line (the TCP
+        // fallback announcing itself) or stderr EOF (the child exited) fails the test.
+        let mut stderr = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(
+            child.stderr.take().unwrap(),
+        ));
+        let init = tokio::select! {
+            line = stderr.next_line() => panic!(
+                "defuddle-mcp did not serve the inherited Unix listener; stderr: {line:?}"
+            ),
+            init = session.rpc("initialize", json!({
+                "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}
+            })) => init?,
+        };
         assert!(init["result"]["serverInfo"].is_object(), "{init}");
         let ack = session
             .post(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
@@ -225,13 +236,111 @@ mod inherited {
     }
 }
 
+/// A loopback HTTP origin serving the example.com fixture page. Returns its URL and a
+/// counter of the requests it answered.
+#[cfg(unix)]
+async fn serve_loopback_page()
+-> Result<(String, std::sync::Arc<std::sync::atomic::AtomicUsize>), Box<dyn Error>> {
+    use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let page = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/example.html"
+    ))?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let served = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&served);
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.expect("accept origin request");
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).await.expect("read origin request");
+                assert_ne!(read, 0, "origin request ended before its headers");
+                request.extend_from_slice(&buffer[..read]);
+            }
+            assert!(request.starts_with(b"GET / HTTP/1.1\r\n"), "{request:?}");
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                page.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(&page);
+            stream
+                .write_all(&response)
+                .await
+                .expect("write origin response");
+            stream.shutdown().await.expect("close origin response");
+        }
+    });
+    Ok((format!("http://{address}/"), served))
+}
+
+/// A Unix-socket egress broker, the transport the shipped broker-only build uses: it
+/// reads the request head, connects to the `Host` authority, and relays both directions.
+#[cfg(unix)]
+fn serve_forwarding_broker(
+    socket: &Path,
+) -> Result<std::sync::Arc<std::sync::atomic::AtomicUsize>, Box<dyn Error>> {
+    use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::UnixListener::bind(socket)?;
+    let forwarded = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&forwarded);
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.expect("accept broker request");
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = client.read(&mut buffer).await.expect("read broker request");
+                    assert_ne!(read, 0, "broker request ended before its headers");
+                    head.extend_from_slice(&buffer[..read]);
+                }
+                let host = std::str::from_utf8(&head)
+                    .expect("request head is UTF-8")
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("host:"))
+                    .map(|value| value.trim().to_owned())
+                    .expect("broker request has a Host header");
+                let mut upstream = tokio::net::TcpStream::connect(&host)
+                    .await
+                    .expect("connect upstream");
+                upstream
+                    .write_all(&head)
+                    .await
+                    .expect("forward request head");
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+    Ok(forwarded)
+}
+
+#[cfg(unix)]
 #[tokio::test]
-async fn search_saved_finds_a_live_page_saved_over_stdio() -> Result<(), Box<dyn Error>> {
+async fn search_saved_finds_a_brokered_loopback_page_saved_over_stdio() -> Result<(), Box<dyn Error>>
+{
+    use std::sync::atomic::Ordering;
+
     let root = tempfile::tempdir()?;
+    let broker_dir = tempfile::tempdir()?;
+    let broker_socket = broker_dir.path().join("broker.sock");
+    let (page_url, served) = serve_loopback_page().await?;
+    let forwarded = serve_forwarding_broker(&broker_socket)?;
     let mut command = binary();
     command
         .arg("stdio")
-        .env("DEFUDDLE_WORKSPACE_ROOT", root.path());
+        .env("DEFUDDLE_WORKSPACE_ROOT", root.path())
+        .env("KAGMUS_BROKER_SOCKET", &broker_socket);
     let client = Client.serve(TokioChildProcess::new(command)?).await?;
     let tools = client.peer().list_all_tools().await?;
     assert!(
@@ -244,7 +353,7 @@ async fn search_saved_finds_a_live_page_saved_over_stdio() -> Result<(), Box<dyn
         .call_tool(
             CallToolRequestParams::new("fetch_and_save_markdown").with_arguments(
                 serde_json::from_value(
-                    json!({"url": "https://example.com", "output_path": "pages/example.md"}),
+                    json!({"url": page_url, "output_path": "pages/example.md"}),
                 )?,
             ),
         )
@@ -252,9 +361,19 @@ async fn search_saved_finds_a_live_page_saved_over_stdio() -> Result<(), Box<dyn
     assert_ne!(
         saved.is_error,
         Some(true),
-        "live fetch and save failed: {saved:?}"
+        "brokered fetch and save failed: {saved:?}"
     );
     assert!(root.path().join("pages/example.md").is_file(), "{saved:?}");
+    assert_eq!(
+        forwarded.load(Ordering::SeqCst),
+        1,
+        "fetch must use the broker"
+    );
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        1,
+        "broker must reach the origin"
+    );
 
     let result = client
         .peer()
