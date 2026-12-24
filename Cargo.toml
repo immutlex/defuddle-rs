@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88.0"
 license = "MIT"
-repository = "https://github.com/npiesco/defuddle-rs"
 authors = ["Nicholas G. Piesco"]
 description = "Clean-room Rust port of defuddle — extract clean markdown from web pages"
 
