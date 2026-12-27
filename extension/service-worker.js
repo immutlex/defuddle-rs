@@ -13,6 +13,37 @@ function isExtensionPage(url) {
   return typeof url === "string" && url.startsWith(extensionPagePrefix());
 }
 
+function isExtensionSender(sender) {
+  return Boolean(sender && sender.id === chrome.runtime.id && isExtensionPage(sender.url));
+}
+
+function isHttpUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function parseExactOrigin(raw) {
+  if (typeof raw !== "string" || !raw.trim()) {
+    return null;
+  }
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    if ((parsed.pathname && parsed.pathname !== "/") || parsed.search || parsed.hash) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 async function getOrCreatePanelTab() {
   const tabs = await chrome.tabs.query({});
   const existing = tabs.find((tab) => tab.url && tab.url.startsWith(panelUrl()));
@@ -50,11 +81,22 @@ async function captureTab(tabId) {
 }
 
 async function getCurrentPageTab() {
-  const tabs = await chrome.tabs.query({
+  const focused = await chrome.tabs.query({
     active: true,
     lastFocusedWindow: true,
   });
-  return tabs.find((tab) => tab.id && tab.url && !isExtensionPage(tab.url)) || null;
+  const direct = focused.find((tab) => tab.id && tab.url && !isExtensionPage(tab.url) && isHttpUrl(tab.url));
+  if (direct) {
+    return direct;
+  }
+
+  // When panel.html is opened as a standalone tab instead of a side panel, pick the most
+  // recently accessed normal browser webpage tab.
+  const all = await chrome.tabs.query({ windowType: "normal" });
+  const candidates = all
+    .filter((tab) => tab.id && tab.url && !isExtensionPage(tab.url) && isHttpUrl(tab.url))
+    .sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+  return candidates[0] || null;
 }
 
 async function handleCaptureFromTab(tab, { openPanel = true } = {}) {
@@ -85,9 +127,76 @@ chrome.runtime.onInstalled.addListener(enableSidePanelAction);
 chrome.runtime.onStartup.addListener(enableSidePanelAction);
 enableSidePanelAction();
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (!message || typeof message !== "object") {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || typeof message !== "object" || !isExtensionSender(sender)) {
     return undefined;
+  }
+
+  if (message.type === "DEFUDDLE_SEND_TO_CONSOLE") {
+    (async () => {
+      const origin = parseExactOrigin(message.consoleOrigin);
+      if (!origin) {
+        sendResponse({ ok: false, error: "Console origin must be an exact http:// or https:// origin." });
+        return;
+      }
+      if (typeof message.pairingToken !== "string" || !message.pairingToken.trim()) {
+        sendResponse({ ok: false, error: "A pairing code from the console is required." });
+        return;
+      }
+      if (!message.payload || typeof message.payload !== "object" || typeof message.payload.html !== "string") {
+        sendResponse({ ok: false, error: "No captured HTML payload is ready to send." });
+        return;
+      }
+
+      const tabs = await chrome.tabs.query({});
+      const matches = tabs
+        .filter((tab) => {
+          if (!tab.id || !tab.url || isExtensionPage(tab.url)) {
+            return false;
+          }
+          try {
+            return new URL(tab.url).origin === origin;
+          } catch {
+            return false;
+          }
+        })
+        .sort((a, b) => {
+          if (Boolean(a.active) !== Boolean(b.active)) {
+            return a.active ? -1 : 1;
+          }
+          return (b.lastAccessed || 0) - (a.lastAccessed || 0);
+        });
+
+      const target = matches[0];
+      if (!target) {
+        sendResponse({
+          ok: false,
+          error: `No open tab matches ${origin}. Open the console tab and try again.`,
+        });
+        return;
+      }
+
+      try {
+        const result = await chrome.tabs.sendMessage(target.id, {
+          type: "DEFUDDLE_DELIVER_CAPTURE",
+          consoleOrigin: origin,
+          pairingToken: message.pairingToken.trim(),
+          payload: message.payload,
+        });
+        if (!result?.ok) {
+          sendResponse({ ok: false, error: result?.error || `The console tab at ${origin} did not accept the capture.` });
+          return;
+        }
+        sendResponse({ ok: true, origin });
+      } catch (error) {
+        sendResponse({
+          ok: false,
+          error: `Failed to reach the console tab at ${origin}: ${error?.message || String(error)}`,
+        });
+      }
+    })();
+
+    return true;
   }
 
   if (message.type === "DEFUDDLE_CAPTURE_ACTIVE_TAB") {

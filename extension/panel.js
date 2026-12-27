@@ -2,6 +2,8 @@ import { initDefuddleWasm, parse } from "./wasm/index.js";
 
 const STORAGE_KEY = "defuddle_rs_extension_state";
 const CAPTURE_KEY = "defuddle_latest_capture";
+const CONSOLE_ORIGIN_KEY = "defuddle_console_origin";
+const CONSOLE_TOKEN_KEY = "defuddle_console_pairing_token";
 const REPO_URL = "https://github.com/npiesco/defuddle-rs";
 const SAMPLE_URL = "https://example.com/articles/clean-room-port";
 const SAMPLE_HTML = `<!DOCTYPE html>
@@ -68,6 +70,10 @@ const elements = {
   captureTitle: document.querySelector("#capture-title"),
   captureUrl: document.querySelector("#capture-url"),
   captureTime: document.querySelector("#capture-time"),
+  consoleOriginInput: document.querySelector("#console-origin-input"),
+  consoleTokenInput: document.querySelector("#console-token-input"),
+  saveConsoleTarget: document.querySelector("#save-console-target"),
+  sendToConsoleButton: document.querySelector("#send-to-console-button"),
 };
 
 function saveState() {
@@ -483,6 +489,86 @@ async function maybeImportLatestCapture() {
   setBanner(`Imported ${payload.url || "captured tab"} from the extension.`, "success");
 }
 
+function normalizeConsoleOrigin(raw) {
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (!value) {
+    throw new Error("Enter the AI Workcell console origin first.");
+  }
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error("Console origin must be a valid http:// or https:// origin.");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Console origin must use http:// or https://.");
+  }
+  if ((parsed.pathname && parsed.pathname !== "/") || parsed.search || parsed.hash) {
+    throw new Error("Console origin must not include a path, query, or fragment.");
+  }
+  return parsed.origin;
+}
+
+async function loadConsoleTarget() {
+  if (!chrome.storage?.local?.get || !elements.consoleOriginInput) {
+    return;
+  }
+  try {
+    const storedOrigin = await chrome.storage.local.get(CONSOLE_ORIGIN_KEY);
+    if (typeof storedOrigin?.[CONSOLE_ORIGIN_KEY] === "string") {
+      elements.consoleOriginInput.value = storedOrigin[CONSOLE_ORIGIN_KEY];
+    }
+    if (chrome.storage?.session?.get && elements.consoleTokenInput) {
+      const storedToken = await chrome.storage.session.get(CONSOLE_TOKEN_KEY);
+      if (typeof storedToken?.[CONSOLE_TOKEN_KEY] === "string") {
+        elements.consoleTokenInput.value = storedToken[CONSOLE_TOKEN_KEY];
+      }
+    }
+  } catch {
+    // Ignore storage read errors when running inside a restricted host frame.
+  }
+}
+
+async function saveConsoleTarget() {
+  const origin = normalizeConsoleOrigin(elements.consoleOriginInput?.value);
+  const token = typeof elements.consoleTokenInput?.value === "string"
+    ? elements.consoleTokenInput.value.trim()
+    : "";
+  elements.consoleOriginInput.value = origin;
+  if (chrome.storage?.local?.set) {
+    await chrome.storage.local.set({ [CONSOLE_ORIGIN_KEY]: origin });
+  }
+  if (chrome.storage?.session?.set) {
+    if (token) {
+      await chrome.storage.session.set({ [CONSOLE_TOKEN_KEY]: token });
+    } else if (chrome.storage?.session?.remove) {
+      await chrome.storage.session.remove(CONSOLE_TOKEN_KEY);
+    }
+  }
+  setBanner(`Saved console target ${origin}.`, "success");
+  return { origin, token };
+}
+
+async function sendLatestCaptureToConsole() {
+  if (!state.latestCapture || !state.latestCapture.html) {
+    throw new Error("Capture a tab first before sending it to the console.");
+  }
+  const { origin, token } = await saveConsoleTarget();
+  if (!token) {
+    throw new Error("Paste the pairing code from the console's Digestive tab first.");
+  }
+  const response = await chrome.runtime.sendMessage({
+    type: "DEFUDDLE_SEND_TO_CONSOLE",
+    consoleOrigin: origin,
+    pairingToken: token,
+    payload: state.latestCapture,
+  });
+  if (!response?.ok) {
+    throw new Error(response?.error || "Could not send capture to the console.");
+  }
+  setBanner(`Sent capture to ${origin}.`, "success");
+}
+
 async function captureActiveTab() {
   const response = await chrome.runtime.sendMessage({
     type: "DEFUDDLE_CAPTURE_ACTIVE_TAB",
@@ -532,6 +618,27 @@ function wireEvents() {
       await captureActiveTab();
     }),
   );
+
+  if (elements.saveConsoleTarget) {
+    elements.saveConsoleTarget.addEventListener("click", async () => {
+      try {
+        clearBanner();
+        await saveConsoleTarget();
+      } catch (error) {
+        setBanner(error.message, "error");
+      }
+    });
+  }
+
+  if (elements.sendToConsoleButton) {
+    elements.sendToConsoleButton.addEventListener(
+      "click",
+      withBusyState(elements.sendToConsoleButton, "Sending…", async () => {
+        clearBanner();
+        await sendLatestCaptureToConsole();
+      }),
+    );
+  }
 
   elements.githubLink.addEventListener("click", async (event) => {
     event.preventDefault();
@@ -737,6 +844,7 @@ async function boot() {
     setBanner("Restored your previous HTML draft from local storage.", "info");
   }
 
+  await loadConsoleTarget();
   await maybeImportLatestCapture();
 }
 

@@ -74,6 +74,20 @@
                 <strong id="capture-time">Not yet</strong>
               </div>
             </div>
+            <div id="console-send-section">
+              <label class="field compact-field">
+                <span>Console origin</span>
+                <input id="console-origin-input" type="url" placeholder="https://console.example.com" />
+              </label>
+              <label class="field compact-field">
+                <span>Pairing code</span>
+                <input id="console-token-input" type="password" placeholder="Paste pairing code from Digestive tab" autocomplete="off" />
+              </label>
+              <div class="action-row">
+                <button id="save-console-target" class="button button-ghost" type="button">Save target</button>
+                <button id="send-to-console-button" class="button button-primary" type="button">Send to Console</button>
+              </div>
+            </div>
           </section>
 
           <section id="url-pane" class="mode-pane is-active">
