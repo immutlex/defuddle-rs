@@ -1,6 +1,12 @@
 import { initDefuddleWasm, parse } from "./wasm/index.js";
 
-const STORAGE_KEY = "defuddle_rs_browser_state_v1";
+const UNSCOPED_STORAGE_KEY = "defuddle_rs_browser_state";
+const STORAGE_KEY_PREFIX = "defuddle_rs_browser_state:";
+const MAX_STORED_FILE_BYTES = 256 * 1024;
+let activeStorageKey = null;
+let lastRestoreError = null;
+let storageRestoreBlocked = false;
+let scopeGeneration = 0;
 const SAMPLE_URL = "https://example.com/articles/clean-room-port";
 const SAMPLE_HTML = `<!DOCTYPE html>
 <html lang="en">
@@ -63,23 +69,60 @@ const elements = {
   summaryWordCount: document.querySelector("#summary-word-count"),
 };
 
+function resetDraftState() {
+  state.mode = "url";
+  state.htmlDraft = "";
+  state.htmlUrl = "";
+  state.fetchUrl = "";
+  state.importedFileName = "";
+  state.importedFileContent = "";
+  state.activeTab = "markdown";
+  state.result = null;
+  state.pendingExtensionCapture = null;
+}
+
 function saveState() {
+  if (!activeStorageKey || storageRestoreBlocked) {
+    return;
+  }
+  const fileBytes = new TextEncoder().encode(state.importedFileContent || "").length;
   const snapshot = {
     mode: state.mode,
     htmlDraft: state.htmlDraft,
     htmlUrl: state.htmlUrl,
     fetchUrl: state.fetchUrl,
     importedFileName: state.importedFileName,
-    importedFileContent: state.importedFileContent,
+    importedFileContent: fileBytes > MAX_STORED_FILE_BYTES ? "" : state.importedFileContent,
     activeTab: state.activeTab,
   };
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+  try {
+    localStorage.setItem(activeStorageKey, JSON.stringify(snapshot));
+  } catch (err) {
+    const isQuota = Boolean(err && (err.name === "QuotaExceededError" || err.code === 22));
+    setBanner(
+      isQuota
+        ? "Browser storage quota exceeded; draft is kept in memory for this tab only."
+        : "Browser storage unavailable; draft is kept in memory for this tab only.",
+      "warning",
+    );
+  }
 }
 
 function restoreState() {
-  const raw = localStorage.getItem(STORAGE_KEY);
+  resetDraftState();
+  if (!activeStorageKey) {
+    return { ok: true };
+  }
+  let raw = null;
+  try {
+    raw = localStorage.getItem(activeStorageKey);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.warn("failed to read Defuddle draft from localStorage", err);
+    return { ok: false, error: "storage-restore-failed", detail };
+  }
   if (!raw) {
-    return;
+    return { ok: true };
   }
 
   try {
@@ -91,8 +134,11 @@ function restoreState() {
     state.importedFileName = saved.importedFileName || "";
     state.importedFileContent = saved.importedFileContent || "";
     state.activeTab = saved.activeTab || state.activeTab;
+    return { ok: true };
   } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
     console.warn("failed to restore state", error);
+    return { ok: false, error: "storage-restore-corrupt", detail };
   }
 }
 
@@ -119,7 +165,8 @@ function formatBytes(text) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function setMode(nextMode) {
+function setMode(nextMode, options = {}) {
+  const persist = options.persist !== false;
   state.mode = nextMode;
   document.querySelectorAll(".mode-chip").forEach((chip) => {
     chip.classList.toggle("is-active", chip.dataset.mode === nextMode);
@@ -127,10 +174,13 @@ function setMode(nextMode) {
   document.querySelectorAll(".mode-pane").forEach((pane) => {
     pane.classList.toggle("is-active", pane.id === `${nextMode}-pane`);
   });
-  saveState();
+  if (persist) {
+    saveState();
+  }
 }
 
-function setActiveTab(nextTab) {
+function setActiveTab(nextTab, options = {}) {
+  const persist = options.persist !== false;
   state.activeTab = nextTab;
   document.querySelectorAll(".tab").forEach((tab) => {
     tab.classList.toggle("is-active", tab.dataset.tab === nextTab);
@@ -138,17 +188,20 @@ function setActiveTab(nextTab) {
   document.querySelectorAll(".tab-panel").forEach((panel) => {
     panel.classList.toggle("is-active", panel.id === `tab-${nextTab}`);
   });
-  saveState();
+  if (persist) {
+    saveState();
+  }
 }
 
-function syncInputsFromState() {
+function syncInputsFromState(options = {}) {
+  const persist = options.persist === true;
   elements.htmlInput.value = state.htmlDraft;
   elements.htmlUrlInput.value = state.htmlUrl;
   elements.urlInput.value = state.fetchUrl;
   elements.fileName.textContent = state.importedFileName || "No file loaded";
   elements.draftBytes.textContent = formatBytes(state.htmlDraft);
-  setMode(state.mode);
-  setActiveTab(state.activeTab);
+  setMode(state.mode, { persist });
+  setActiveTab(state.activeTab, { persist });
 }
 
 function updateRuntimeCard() {
@@ -159,7 +212,41 @@ function readCurrentUrl() {
   return (state.htmlUrl || state.fetchUrl || "https://example.com/article").trim();
 }
 
-function sanitizePreviewDocument(contentHtml) {
+// What an article is made of. Everything else in a parsed page is markup that acts, not content.
+const PREVIEW_ELEMENTS = new Set(
+  ("a abbr article aside b blockquote br caption cite code col colgroup dd del details dfn div dl dt em " +
+    "figcaption figure footer h1 h2 h3 h4 h5 h6 header hr i img ins kbd li main mark ol p picture pre q s " +
+    "samp section small span strong sub summary sup table tbody td tfoot th thead time tr u ul var").split(" "),
+);
+const PREVIEW_ATTRIBUTES = new Set(
+  "alt colspan datetime dir height href lang rowspan scope src start title width".split(" "),
+);
+const PREVIEW_LINKS = new Set(["http:", "https:", "mailto:"]);
+
+function sanitizedArticle(contentHtml) {
+  const { body } = new DOMParser().parseFromString(contentHtml, "text/html");
+  for (const element of body.querySelectorAll("*")) {
+    if (!PREVIEW_ELEMENTS.has(element.localName)) {
+      // A site's own element only wraps content; the browser's own ones act on it.
+      if (element instanceof HTMLUnknownElement || element.localName.includes("-")) {
+        element.replaceWith(...element.childNodes);
+      } else {
+        element.remove();
+      }
+      continue;
+    }
+    for (const { name, value } of [...element.attributes]) {
+      const link = name === "href" || name === "src";
+      const leads = link && URL.canParse(value, readCurrentUrl()) && new URL(value, readCurrentUrl()).protocol;
+      if (!PREVIEW_ATTRIBUTES.has(name) || (link && !PREVIEW_LINKS.has(leads))) {
+        element.removeAttribute(name);
+      }
+    }
+  }
+  return body.innerHTML;
+}
+
+function previewDocument(contentHtml) {
   return `<!DOCTYPE html>
 <html lang="en">
   <head>
@@ -193,7 +280,7 @@ function sanitizePreviewDocument(contentHtml) {
       }
     </style>
   </head>
-  <body>${contentHtml}</body>
+  <body>${sanitizedArticle(contentHtml)}</body>
 </html>`;
 }
 
@@ -210,7 +297,7 @@ function renderResult(result) {
   elements.markdownOutput.textContent = result.content_markdown || "";
   elements.htmlOutput.textContent = result.content_html || "";
   elements.jsonOutput.textContent = JSON.stringify(result, null, 2);
-  elements.previewFrame.srcdoc = sanitizePreviewDocument(result.content_html || "");
+  elements.previewFrame.srcdoc = previewDocument(result.content_html || "");
   elements.lastRun.textContent = new Date().toLocaleTimeString([], {
     hour: "numeric",
     minute: "2-digit",
@@ -251,14 +338,17 @@ function withBusyState(button, label, task) {
       return;
     }
 
+    const gen = scopeGeneration;
     const previous = button.textContent;
     button.disabled = true;
     button.textContent = label;
 
     try {
-      await task();
+      await task(gen);
     } catch (error) {
-      setBanner(error.message || String(error), "error");
+      if (gen === scopeGeneration) {
+        setBanner(error.message || String(error), "error");
+      }
     } finally {
       button.disabled = false;
       button.textContent = previous;
@@ -314,8 +404,11 @@ async function fetchPageHtml(url) {
   }
 }
 
-async function importFile(file) {
+async function importFile(file, gen = scopeGeneration) {
   const text = await file.text();
+  if (gen !== scopeGeneration) {
+    return;
+  }
   state.importedFileName = file.name;
   state.importedFileContent = text;
   elements.fileName.textContent = file.name;
@@ -448,7 +541,7 @@ function wireEvents() {
   const fetchParseButton = document.querySelector("#fetch-parse-button");
   fetchParseButton.addEventListener(
     "click",
-    withBusyState(fetchParseButton, "Fetching…", async () => {
+    withBusyState(fetchParseButton, "Fetching…", async (gen) => {
       clearBanner();
       const url = state.fetchUrl.trim();
       if (!url) {
@@ -457,8 +550,14 @@ function wireEvents() {
 
       try {
         const html = await fetchPageHtml(url);
+        if (gen !== scopeGeneration) {
+          return;
+        }
         parseHtml(html, url);
       } catch (error) {
+        if (gen !== scopeGeneration) {
+          return;
+        }
         resetResult();
         setBanner(error.message, "warning");
       }
@@ -546,10 +645,13 @@ function wireEvents() {
       return;
     }
 
+    const gen = scopeGeneration;
     try {
-      await importFile(file);
+      await importFile(file, gen);
     } catch (error) {
-      setBanner(error.message, "error");
+      if (gen === scopeGeneration) {
+        setBanner(error.message, "error");
+      }
     }
   });
 
@@ -572,17 +674,34 @@ function wireEvents() {
       return;
     }
 
+    const gen = scopeGeneration;
     try {
-      await importFile(file);
+      await importFile(file, gen);
     } catch (error) {
-      setBanner(error.message, "error");
+      if (gen === scopeGeneration) {
+        setBanner(error.message, "error");
+      }
     }
   });
 }
 
+function restoreFailureBanner(error, detail) {
+  return error === "storage-restore-corrupt"
+    ? "Your saved draft could not be read (corrupt browser storage). New edits here will not be saved; copy them before you reload or sign out."
+    : `Browser storage is unavailable; saved draft could not be restored (${detail}). New edits here will not be saved; copy them before you reload or sign out.`;
+}
+
 async function boot() {
-  restoreState();
-  syncInputsFromState();
+  resetDraftState();
+  if (window.parent === window) {
+    activeStorageKey = UNSCOPED_STORAGE_KEY;
+    const restored = restoreState();
+    if (!restored.ok) {
+      lastRestoreError = { error: restored.error, detail: restored.detail };
+      storageRestoreBlocked = true;
+    }
+  }
+  syncInputsFromState({ persist: false });
   wireEvents();
   resetResult();
   setBanner("Loading the WASM parser…", "info");
@@ -598,7 +717,9 @@ async function boot() {
     return;
   }
 
-  if (state.htmlDraft.trim()) {
+  if (lastRestoreError !== null) {
+    setBanner(restoreFailureBanner(lastRestoreError.error, lastRestoreError.detail), "warning");
+  } else if (state.htmlDraft.trim()) {
     setBanner("Restored your previous HTML draft from local storage.", "info");
   }
 
@@ -614,3 +735,95 @@ async function boot() {
 }
 
 boot();
+
+window.addEventListener("message", (event) => {
+  if (event.origin !== window.location.origin || event.source !== window.parent) return;
+  const msg = event.data;
+  if (!msg || typeof msg !== "object" || msg.source !== "aiworkcell-digestive") return;
+  const reply = (ok, error, detail) => {
+    event.source?.postMessage(
+      { source: "defuddle-rs", type: "ack", requestId: msg.requestId, command: msg.command, ok, ...(error ? { error, detail } : {}) },
+      event.origin,
+    );
+  };
+  try {
+    const scope = msg.scope;
+    if (!scope || typeof scope.sessionId !== "string" || !scope.sessionId) {
+      reply(false, "invalid-scope", "Missing sessionId");
+      return;
+    }
+    const nextKey = `${STORAGE_KEY_PREFIX}${scope.sessionId}:${scope.space ?? "shared"}`;
+    if (msg.command === "scope") {
+      if (nextKey !== activeStorageKey) {
+        scopeGeneration += 1;
+        activeStorageKey = nextKey;
+        const restored = restoreState();
+        syncInputsFromState({ persist: false });
+        resetResult();
+        if (!restored.ok) {
+          lastRestoreError = { error: restored.error, detail: restored.detail };
+          storageRestoreBlocked = true;
+          setBanner(restoreFailureBanner(restored.error, restored.detail), "warning");
+          reply(false, restored.error, restored.detail);
+          return;
+        }
+        lastRestoreError = null;
+        storageRestoreBlocked = false;
+        if (state.htmlDraft.trim()) {
+          setBanner("Restored your previous HTML draft from local storage.", "info");
+        } else {
+          clearBanner();
+        }
+      } else if (lastRestoreError !== null) {
+        reply(false, lastRestoreError.error, lastRestoreError.detail);
+        return;
+      }
+      reply(true);
+    } else if (msg.command === "clear") {
+      scopeGeneration += 1;
+      const failedKeys = [];
+      let clearError = null;
+      try {
+        const sessionPrefix = `${STORAGE_KEY_PREFIX}${scope.sessionId}:`;
+        const keysToRemove = [];
+        for (let i = 0; i < localStorage.length; i += 1) {
+          const key = localStorage.key(i);
+          if (key && (key === nextKey || key === UNSCOPED_STORAGE_KEY || key.startsWith(sessionPrefix))) {
+            keysToRemove.push(key);
+          }
+        }
+        for (const key of keysToRemove) {
+          try {
+            localStorage.removeItem(key);
+          } catch (err) {
+            failedKeys.push(key);
+            clearError = err instanceof Error ? err.message : String(err);
+          }
+        }
+      } catch (err) {
+        clearError = err instanceof Error ? err.message : String(err);
+      }
+      activeStorageKey = null;
+      lastRestoreError = null;
+      storageRestoreBlocked = false;
+      resetDraftState();
+      syncInputsFromState({ persist: false });
+      resetResult();
+      if (clearError !== null || failedKeys.length > 0) {
+        const detail = failedKeys.length > 0
+          ? `Could not remove ${failedKeys.join(", ")}: ${clearError}`
+          : `Storage clear failed: ${clearError}`;
+        console.error("Failed to clear Defuddle session storage:", detail);
+        setBanner(`Draft view cleared, but stored draft may still remain in browser storage (${detail}).`, "error");
+        reply(false, "storage-clear-failed", detail);
+      } else {
+        setBanner("Cleared session draft.", "info");
+        reply(true);
+      }
+    } else {
+      reply(false, "unknown-command", `Unknown command: ${String(msg.command)}`);
+    }
+  } catch (err) {
+    reply(false, "internal-error", err instanceof Error ? err.message : String(err));
+  }
+});

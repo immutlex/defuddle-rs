@@ -1,6 +1,6 @@
 import { initDefuddleWasm, parse } from "./wasm/index.js";
 
-const STORAGE_KEY = "defuddle_rs_extension_state_v1";
+const STORAGE_KEY = "defuddle_rs_extension_state";
 const CAPTURE_KEY = "defuddle_latest_capture";
 const REPO_URL = "https://github.com/npiesco/defuddle-rs";
 const SAMPLE_URL = "https://example.com/articles/clean-room-port";

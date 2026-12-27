@@ -3,7 +3,7 @@ const path = require('path');
 
 module.exports = defineConfig({
   testDir: '.',
-  testMatch: ['wasm.spec.js'],
+  testMatch: ['wasm.spec.js', 'app-host-parity.spec.js'],
   reporter: 'list',
   timeout: 120000,
   use: {
