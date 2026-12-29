@@ -89,20 +89,18 @@ async fn cancelled_fetch_closes_the_broker_stream() -> Result<(), Box<dyn Error>
     let stdout = child.stdout.take().expect("child stdout");
     let mut stdout = BufReader::new(stdout);
 
+    let params = rmcp::model::InitializeRequestParams::new(
+        rmcp::model::ClientCapabilities::default(),
+        rmcp::model::Implementation::new("defuddle-cancellation-test", "1"),
+    )
+    .with_protocol_version(rmcp::model::ProtocolVersion::V_2024_11_05);
     send_json(
         &mut stdin,
         &serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "defuddle-cancellation-test",
-                    "version": "1"
-                }
-            }
+            "params": params
         }),
     )
     .await?;

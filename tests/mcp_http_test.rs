@@ -73,7 +73,18 @@ async fn inherited_unix_listener_serves_mcp() {
     // inherited listener is not being served, so fail on that event instead of hanging.
     let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
 
-    let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#;
+    let params = rmcp::model::InitializeRequestParams::new(
+        rmcp::model::ClientCapabilities::default(),
+        rmcp::model::Implementation::new("test", "0"),
+    )
+    .with_protocol_version(rmcp::model::ProtocolVersion::V_2025_03_26);
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": params,
+    })
+    .to_string();
     let request = format!(
         "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len(),

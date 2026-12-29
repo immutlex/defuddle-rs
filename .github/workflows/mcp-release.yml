@@ -8,6 +8,10 @@ on:
       - README.md
       - MCP.md
       - src/**
+      - .cargo/**
+      - tools/compiler-lints/**
+      - clippy.toml
+      - rust-toolchain.toml
       - tests/**
       - .github/workflows/mcp-release.yml
   push:
@@ -19,6 +23,10 @@ on:
       - README.md
       - MCP.md
       - src/**
+      - .cargo/**
+      - tools/compiler-lints/**
+      - clippy.toml
+      - rust-toolchain.toml
       - tests/**
       - .github/workflows/mcp-release.yml
   workflow_dispatch:
@@ -38,8 +46,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Bootstrap the compiler gate
+        shell: bash
+        run: |
+          mkdir -p tools/compiler-lints/bin
+          rustc --edition=2024 -Dwarnings -Copt-level=2 tools/compiler-lints/bootstrap.rs -o tools/compiler-lints/bin/fogscrib-bootstrap
+          ./tools/compiler-lints/bin/fogscrib-bootstrap --lint
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run MCP integration tests
         run: cargo test --test mcp_server_test --test mcp_http_test
@@ -81,8 +96,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Bootstrap the compiler gate
+        shell: bash
+        run: |
+          mkdir -p tools/compiler-lints/bin
+          rustc --edition=2024 -Dwarnings -Copt-level=2 tools/compiler-lints/bootstrap.rs -o tools/compiler-lints/bin/fogscrib-bootstrap
+          ./tools/compiler-lints/bin/fogscrib-bootstrap --lint
 
       - name: Build release MCP binary
         run: cargo build --release --bin defuddle-mcp

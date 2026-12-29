@@ -1,5 +1,7 @@
 import { initDefuddleWasm, parse } from "./wasm/index.js";
 
+const chrome = globalThis.chrome;
+
 const STORAGE_KEY = "defuddle_rs_extension_state";
 const CAPTURE_KEY = "defuddle_latest_capture";
 const CONSOLE_ORIGIN_KEY = "defuddle_console_origin";
@@ -476,8 +478,8 @@ function updateCaptureSummary(payload) {
 }
 
 async function maybeImportLatestCapture() {
-  const stored = await chrome.storage.session.get(CAPTURE_KEY);
-  const payload = stored[CAPTURE_KEY] || null;
+  const stored = await chrome?.storage?.session?.get(CAPTURE_KEY);
+  const payload = stored?.[CAPTURE_KEY] ?? null;
   updateCaptureSummary(payload);
 
   if (!payload || !payload.html || !state.wasmReady) {
@@ -510,7 +512,7 @@ function normalizeConsoleOrigin(raw) {
 }
 
 async function loadConsoleTarget() {
-  if (!chrome.storage?.local?.get || !elements.consoleOriginInput) {
+  if (!chrome?.storage?.local?.get || !elements.consoleOriginInput) {
     return;
   }
   try {
@@ -518,7 +520,7 @@ async function loadConsoleTarget() {
     if (typeof storedOrigin?.[CONSOLE_ORIGIN_KEY] === "string") {
       elements.consoleOriginInput.value = storedOrigin[CONSOLE_ORIGIN_KEY];
     }
-    if (chrome.storage?.session?.get && elements.consoleTokenInput) {
+    if (chrome?.storage?.session?.get && elements.consoleTokenInput) {
       const storedToken = await chrome.storage.session.get(CONSOLE_TOKEN_KEY);
       if (typeof storedToken?.[CONSOLE_TOKEN_KEY] === "string") {
         elements.consoleTokenInput.value = storedToken[CONSOLE_TOKEN_KEY];
@@ -535,13 +537,13 @@ async function saveConsoleTarget() {
     ? elements.consoleTokenInput.value.trim()
     : "";
   elements.consoleOriginInput.value = origin;
-  if (chrome.storage?.local?.set) {
+  if (chrome?.storage?.local?.set) {
     await chrome.storage.local.set({ [CONSOLE_ORIGIN_KEY]: origin });
   }
-  if (chrome.storage?.session?.set) {
+  if (chrome?.storage?.session?.set) {
     if (token) {
       await chrome.storage.session.set({ [CONSOLE_TOKEN_KEY]: token });
-    } else if (chrome.storage?.session?.remove) {
+    } else if (chrome?.storage?.session?.remove) {
       await chrome.storage.session.remove(CONSOLE_TOKEN_KEY);
     }
   }
@@ -586,7 +588,12 @@ async function captureActiveTab() {
 }
 
 function wireEvents() {
-  chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (!chrome?.runtime?.sendMessage) {
+    elements.captureActiveTab.disabled = true;
+    if (elements.sendToConsoleButton) elements.sendToConsoleButton.disabled = true;
+    if (elements.saveConsoleTarget) elements.saveConsoleTarget.disabled = true;
+  }
+  chrome?.storage?.onChanged?.addListener((changes, areaName) => {
     if (areaName !== "session" || !changes[CAPTURE_KEY]) {
       return;
     }
@@ -641,6 +648,7 @@ function wireEvents() {
   }
 
   elements.githubLink.addEventListener("click", async (event) => {
+    if (!chrome?.tabs?.create) return;
     event.preventDefault();
     await chrome.tabs.create({
       url: REPO_URL,

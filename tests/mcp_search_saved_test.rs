@@ -154,13 +154,16 @@ mod inherited {
         let mut stderr = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(
             child.stderr.take().unwrap(),
         ));
+        let params = rmcp::model::InitializeRequestParams::new(
+            rmcp::model::ClientCapabilities::default(),
+            rmcp::model::Implementation::new("test", "0"),
+        )
+        .with_protocol_version(rmcp::model::ProtocolVersion::V_2025_03_26);
         let init = tokio::select! {
             line = stderr.next_line() => panic!(
                 "defuddle-mcp did not serve the inherited Unix listener; stderr: {line:?}"
             ),
-            init = session.rpc("initialize", json!({
-                "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}
-            })) => init?,
+            init = session.rpc("initialize", serde_json::to_value(params)?) => init?,
         };
         assert!(init["result"]["serverInfo"].is_object(), "{init}");
         let ack = session

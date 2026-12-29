@@ -2,6 +2,7 @@
 .env
 node_modules/
 packages/defuddle-wasm/pkg/
+extension/wasm/pkg/
 .cargo-home/
 .wasm-pack-cache/
 dist/

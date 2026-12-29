@@ -181,9 +181,12 @@ println!("{}", result.content_markdown);
 println!("{}", result.word_count);
 ```
 
-Build and test:
+Build and test with the Rust toolchain in `rust-toolchain.toml`:
 
 ```bash
+mkdir -p tools/compiler-lints/bin
+rustc --edition=2024 -Dwarnings -Copt-level=2 tools/compiler-lints/bootstrap.rs -o tools/compiler-lints/bin/fogscrib-bootstrap
+./tools/compiler-lints/bin/fogscrib-bootstrap --lint
 cargo build --release
 cargo test --workspace --locked
 cargo test --workspace --locked --no-default-features
@@ -270,7 +273,11 @@ Build the static app:
 npm run build
 ```
 
-This emits `dist/`.
+This emits `dist/`, including the hosted side panel at `dist/extension/panel.html`.
+The hosted panel loads the same parser from `dist/wasm/` as the browser app.
+A host can replace `dist/extension/host-bridge.js` to provide the extension APIs.
+The file supplied by Defuddle leaves extension-only controls disabled on the web.
+The unpacked browser extension keeps its own parser and uses the browser's extension APIs.
 
 ## API Surface
 

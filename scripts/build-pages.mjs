@@ -27,4 +27,11 @@ copyPath(resolve(rootDir, "app/app.js"), resolve(distDir, "app.js"));
 copyPath(resolve(rootDir, "packages/defuddle-wasm/index.js"), resolve(distDir, "wasm/index.js"));
 copyPath(resolve(rootDir, "packages/defuddle-wasm/index.d.ts"), resolve(distDir, "wasm/index.d.ts"));
 copyPath(resolve(rootDir, "packages/defuddle-wasm/pkg"), resolve(distDir, "wasm/pkg"));
+const hostedExtension = resolve(distDir, "extension");
+for (const file of ["panel.html", "panel.css", "panel.js", "host-bridge.js"]) {
+  copyPath(resolve(rootDir, "extension", file), resolve(hostedExtension, file));
+}
+const hostedWasm = resolve(hostedExtension, "wasm");
+mkdirSync(hostedWasm, { recursive: true });
+writeFileSync(resolve(hostedWasm, "index.js"), 'export * from "../../wasm/index.js";\n');
 writeFileSync(resolve(distDir, ".nojekyll"), "");

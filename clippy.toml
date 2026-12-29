@@ -1,0 +1,11 @@
+# Retained DefId-based Clippy backstop. The mandatory outer compiler pass in
+# tools/compiler-lints checks clock-to-control dataflow, argument-sensitive
+# waits, readiness loops, and internal contract generations.
+# Instant/Duration data, disabled socket timeouts, and one-shot snapshots are
+# not prohibited by their mere existence; their use as timing/polling authority
+# is checked in typed HIR instead.
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "sleeping is a timed guess about when an event happened; wait on the event" },
+    { path = "std::sync::mpsc::Receiver::recv_timeout", reason = "a timed receive abandons a channel that has not delivered yet; use recv and a cancellation signal" },
+]

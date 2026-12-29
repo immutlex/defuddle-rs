@@ -405,3 +405,22 @@ test('preview-frame allowlist sanitizer strips active markup and unsafe links wh
   }
   expect(await frame.locator('#preview-frame').getAttribute('srcdoc')).not.toMatch(/onerror|onclick|onload|javascript:|<script|<iframe|<svg/i);
 });
+
+test('the hosted extension loads the host bridge and the site’s parser', async ({ page }) => {
+  const paths = [];
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  page.on('request', (request) => paths.push(new URL(request.url()).pathname));
+
+  const response = await page.goto('/dist/extension/panel.html');
+  expect(response.status()).toBe(200);
+  await expect(page.locator('#wasm-state')).toHaveText('Ready');
+  await expect(page.locator('#capture-active-tab')).toBeDisabled();
+  await page.locator('#load-sample').click();
+  await page.locator('#parse-html-button').click();
+  await expect(page.locator('#markdown-output')).toContainText('Browser delivery changes the shape of a parser.');
+  expect(errors).toEqual([]);
+  expect(paths).toContain('/dist/extension/host-bridge.js');
+  expect(paths).toContain('/dist/wasm/pkg/defuddle_rs_bg.wasm');
+  expect(paths.some((path) => path.startsWith('/dist/extension/wasm/pkg/'))).toBe(false);
+});

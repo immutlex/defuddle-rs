@@ -27,10 +27,12 @@ jobs:
           node-version: 22
           cache: npm
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
+      - name: Bootstrap the compiler gate
+        shell: bash
+        run: |
+          mkdir -p tools/compiler-lints/bin
+          rustc --edition=2024 -Dwarnings -Copt-level=2 tools/compiler-lints/bootstrap.rs -o tools/compiler-lints/bin/fogscrib-bootstrap
+          ./tools/compiler-lints/bin/fogscrib-bootstrap --lint
 
       - name: Install wasm-pack
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
