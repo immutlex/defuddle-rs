@@ -453,3 +453,56 @@ async fn a_sessionful_server_without_a_session_limit_is_refused_by_name() {
     );
     assert!(!child.wait().await.unwrap().success());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_client_that_closes_its_stream_and_goes_on_posting_keeps_its_session() {
+    let (_child, path, _dir) = sessionful_server(&["--max-sessions", "8"], None);
+    let mut posting = connect(&path).await;
+    let (head, _) = exchange(&mut posting, None, false, INITIALIZE).await;
+    let id = session_id(&head);
+    let mut stream = connect(&path).await;
+    send(&mut stream, "GET", Some(&id), false, "").await;
+    assert!(read_head(&mut stream).await.starts_with("HTTP/1.1 200"));
+    leave(stream).await;
+
+    let (head, body) = exchange(&mut posting, Some(&id), false, PING).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head:?} {body:?}");
+    leave(posting).await;
+    assert!(ping(&path, &id).await.contains("200"));
+}
+
+/// Served the plainest way, the library's sessionful server still holds its limit.
+#[tokio::test]
+async fn an_embedded_server_keeps_to_its_session_limit() -> Result<(), Box<dyn Error>> {
+    let router = defuddle_rs::mcp::DefuddleMcpServer::streamable_http_router(
+        "/mcp",
+        StreamableHttpServerConfig::default(),
+        None,
+        std::num::NonZeroUsize::MIN,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .await
+            .expect("http server should run");
+    });
+
+    let url = format!("http://{address}/mcp");
+    let first = DummyClient
+        .serve(StreamableHttpClientTransport::from_uri(url.clone()))
+        .await?;
+    let second = DummyClient
+        .serve(StreamableHttpClientTransport::from_uri(url))
+        .await;
+    assert!(
+        second.is_err(),
+        "a second session was kept beside the first"
+    );
+
+    first.cancel().await?;
+    server.abort();
+    let _ = server.await;
+    Ok(())
+}
