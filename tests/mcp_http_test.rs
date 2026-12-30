@@ -707,3 +707,114 @@ async fn a_resumed_listening_stream_counts_as_listening() {
 
     assert!(ping(&path, &id).await.contains("404"));
 }
+
+// In the tests below `proxy` stands for a proxy's pooled connection: the clients'
+// requests go over it and it stays open whatever becomes of them. `leave` returns
+// once the server has seen a stream cut.
+
+/// Initializes on a connection that stays open.
+#[cfg(unix)]
+async fn initialize_on(socket: &mut tokio::io::BufReader<tokio::net::UnixStream>) -> String {
+    let (head, _) = exchange(socket, None, false, INITIALIZE).await;
+    session_id(&head)
+}
+
+/// The status line of a ping for `session` on a connection that stays open.
+#[cfg(unix)]
+async fn ping_on(
+    socket: &mut tokio::io::BufReader<tokio::net::UnixStream>,
+    session: &str,
+) -> String {
+    let (head, _) = exchange(socket, Some(session), false, PING).await;
+    head.lines().next().unwrap().to_owned()
+}
+
+/// Opens `session`'s listening stream on a connection of its own.
+#[cfg(unix)]
+async fn listen(
+    path: &std::path::Path,
+    session: &str,
+) -> tokio::io::BufReader<tokio::net::UnixStream> {
+    let mut stream = connect(path).await;
+    send(&mut stream, "GET", Some(session), false, "").await;
+    assert!(read_head(&mut stream).await.starts_with("HTTP/1.1 200"));
+    stream
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn at_the_limit_the_session_cut_longest_ago_is_ended() {
+    let (_child, path, _dir) = sessionful_server(&["--max-sessions", "2"], None);
+    let mut proxy = connect(&path).await;
+    let older = initialize_on(&mut proxy).await;
+    let newer = initialize_on(&mut proxy).await;
+    let older_stream = listen(&path, &older).await;
+    let newer_stream = listen(&path, &newer).await;
+    // The one made last is the one cut first.
+    leave(newer_stream).await;
+    leave(older_stream).await;
+
+    let third = initialize(&path).await;
+
+    assert!(ping_on(&mut proxy, &newer).await.contains("404"));
+    assert!(ping_on(&mut proxy, &older).await.contains("200"));
+    assert!(ping_on(&mut proxy, &third).await.contains("200"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_without_a_connection_is_ended_before_a_cut_one() {
+    let (_child, path, _dir) = sessionful_server(&["--max-sessions", "2"], None);
+    let mut proxy = connect(&path).await;
+    let cut = initialize_on(&mut proxy).await;
+    leave(listen(&path, &cut).await).await;
+    // Left without a connection, after the other's stream was cut.
+    let left = initialize(&path).await;
+
+    let mut held = connect(&path).await;
+    initialize_on(&mut held).await;
+    assert!(ping(&path, &left).await.contains("404"));
+    // Only the cut one is left to take.
+    initialize(&path).await;
+    assert!(ping_on(&mut proxy, &cut).await.contains("404"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cut_session_with_a_running_request_is_ended_only_once_it_is_answered() {
+    let broker_dir = tempfile::tempdir().unwrap();
+    let broker_path = broker_dir.path().join("broker.sock");
+    let broker = tokio::net::UnixListener::bind(&broker_path).unwrap();
+    let (_child, path, _dir) = sessionful_server(&["--max-sessions", "1"], Some(&broker_path));
+    let mut proxy = connect(&path).await;
+    let id = initialize_on(&mut proxy).await;
+    let stream = listen(&path, &id).await;
+    send(&mut proxy, "POST", Some(&id), false, FETCH).await;
+    let answer = read_head(&mut proxy).await;
+    // The fetch is running for as long as the broker keeps its connection.
+    let (fetching, _) = broker.accept().await.unwrap();
+    leave(stream).await;
+
+    let (head, body) = exchange(&mut connect(&path).await, None, true, INITIALIZE).await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head:?} {body:?}");
+
+    drop(fetching);
+    read_body(&mut proxy, &answer).await;
+    initialize(&path).await;
+    assert!(ping_on(&mut proxy, &id).await.contains("404"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cut_session_that_has_sent_something_since_is_not_ended() {
+    let (_child, path, _dir) = sessionful_server(&["--max-sessions", "1"], None);
+    let mut proxy = connect(&path).await;
+    let id = initialize_on(&mut proxy).await;
+    leave(listen(&path, &id).await).await;
+    assert!(ping_on(&mut proxy, &id).await.contains("200"));
+
+    let (head, body) = exchange(&mut connect(&path).await, None, true, INITIALIZE).await;
+
+    assert!(head.starts_with("HTTP/1.1 503"), "{head:?} {body:?}");
+    assert!(ping_on(&mut proxy, &id).await.contains("200"));
+}

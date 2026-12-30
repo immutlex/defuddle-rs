@@ -1,8 +1,16 @@
-//! What ends an MCP session: its DELETE; the end of its listening stream
-//! together with the client's last connection; and, at the limit of kept
-//! sessions, a new client's need for the room. No duration ends one.
+//! When an MCP session ends. No clock ends one.
 //!
-//! A session with a running request is never ended to make room.
+//! It ends on the client's DELETE. A session whose listening stream is open or
+//! was cut also ends when the client's last connection closes.
+//!
+//! When `max_sessions` are held and a new client comes, one session is ended:
+//! the one longest without a connection; if every one has a connection, the one
+//! whose listening stream was cut longest ago and that has sent nothing since
+//! (a proxy can keep its connection open for a client that is gone). A session
+//! with a running request, or whose answer to a request has not been handed to
+//! its connection, is never ended for room. A session that is listening, or that
+//! never listened and has a connection, is not ended either. When there is none
+//! to end, the new client is refused. The order of events decides, not a time.
 //!
 //! A connection's end is recorded before its socket closes, so whatever the
 //! client does on seeing it closed comes after.
@@ -24,7 +32,7 @@ use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::serve::{IncomingStream, Listener};
-use hyper::body::Frame;
+use hyper::body::{Frame, SizeHint};
 use rmcp::transport::streamable_http_server::session::{
     SessionId, SessionManager, local::LocalSessionManager,
 };
@@ -48,8 +56,17 @@ pub(super) struct Sessions {
 #[derive(Default)]
 struct Kept {
     sessions: HashMap<SessionId, Session>,
-    /// Orders the moments sessions were left without a connection.
-    departures: u64,
+    /// Orders the moments sessions were left without a connection, and the
+    /// moments their listening streams were cut.
+    order: u64,
+}
+
+impl Kept {
+    /// The next place in the order of events, never zero.
+    fn next(&mut self) -> u64 {
+        self.order += 1;
+        self.order
+    }
 }
 
 #[derive(Default)]
@@ -59,8 +76,8 @@ struct Session {
     running: usize,
     /// Listening streams open now.
     listening: usize,
-    /// A listening stream was cut and the client has sent nothing since.
-    cut: bool,
+    /// When a listening stream was cut, if the client has sent nothing since.
+    cut: Option<u64>,
     /// When its last connection closed.
     left: u64,
     ended: bool,
@@ -69,6 +86,14 @@ struct Session {
 impl Session {
     fn unattended(&self) -> bool {
         self.connections.is_empty() && self.running == 0 && !self.ended
+    }
+
+    /// When its listening stream was cut, if it may be ended for room on that
+    /// account: it has sent nothing since, listens on no other stream and runs
+    /// nothing.
+    fn cut_since(&self) -> Option<u64> {
+        let quiet = self.listening == 0 && self.running == 0 && !self.ended;
+        self.cut.filter(|_| quiet)
     }
 }
 
@@ -303,8 +328,7 @@ impl Sessions {
         held.ids.retain(|id| kept.sessions.contains_key(id));
         if held.closed {
             // The client hung up while its session was being made.
-            kept.departures += 1;
-            let departure = kept.departures;
+            let departure = kept.next();
             kept.sessions.entry(id.clone()).or_default().left = departure;
         } else {
             held.ids.insert(id.clone());
@@ -324,14 +348,14 @@ impl Sessions {
     ) {
         let mut kept = self.kept();
         for (id, cut) in streams {
+            let moment = cut.then(|| kept.next());
             if let Some(session) = kept.sessions.get_mut(id) {
                 session.listening -= 1;
-                session.cut |= cut;
+                session.cut = moment.or(session.cut);
             }
         }
         for id in left {
-            kept.departures += 1;
-            let departure = kept.departures;
+            let departure = kept.next();
             if let Some(session) = kept.sessions.get_mut(id)
                 && session.connections.remove(&connection)
                 && session.connections.is_empty()
@@ -374,7 +398,7 @@ impl Sessions {
             session.connections.insert(connection.key());
         }
         // The client goes on, whatever became of its stream.
-        session.cut = false;
+        session.cut = None;
         session.running += usize::from(runs);
         Ok(runs.then(|| Running {
             sessions: Arc::clone(self),
@@ -391,12 +415,13 @@ impl Sessions {
     ) -> Response {
         let mut held = connection.held();
         let mut kept = self.kept();
+        let moment = held.closed.then(|| kept.next());
         let Some(session) = kept.sessions.get_mut(id) else {
             return response;
         };
-        if held.closed {
+        if moment.is_some() {
             // Its connection ended before the stream could be carried.
-            session.cut = true;
+            session.cut = moment;
             self.settle(&mut kept, id);
             return response;
         }
@@ -430,7 +455,7 @@ impl Sessions {
     /// Ends the session if its listening client has gone.
     fn settle(self: &Arc<Self>, kept: &mut Kept, id: &SessionId) {
         match kept.sessions.get_mut(id) {
-            Some(session) if session.cut && session.unattended() => session.ended = true,
+            Some(session) if session.cut.is_some() && session.unattended() => session.ended = true,
             _ => return,
         }
         // Without a runtime the server is being torn down, sessions and all.
@@ -471,6 +496,19 @@ impl Sessions {
         Some(id)
     }
 
+    /// The session whose listening stream was cut longest ago.
+    fn cut_longest_ago(&self) -> Option<SessionId> {
+        let mut kept = self.kept();
+        let id = kept
+            .sessions
+            .iter()
+            .filter_map(|(id, session)| Some((session.cut_since()?, id)))
+            .min_by_key(|(cut, _)| *cut)
+            .map(|(_, id)| id.clone())?;
+        kept.sessions.remove(&id);
+        Some(id)
+    }
+
     /// Makes room for the new session `id`, or ends it and says it cannot.
     async fn admit(&self, id: &SessionId) -> bool {
         let _gate = self.gate.lock().await;
@@ -484,11 +522,12 @@ impl Sessions {
             self.close(&over).await;
         }
         while self.manager.sessions.read().await.len() > self.max.get() {
-            let Some(oldest) = self.longest_unattended() else {
+            let spare = self.longest_unattended();
+            let Some(spare) = spare.or_else(|| self.cut_longest_ago()) else {
                 self.close(id).await;
                 return false;
             };
-            self.close(&oldest).await;
+            self.close(&spare).await;
         }
         true
     }
@@ -528,6 +567,33 @@ impl HttpBody for ListeningBody {
                 .stream_over(self.session.stream, false);
         }
         frame
+    }
+}
+
+/// The body of an answer: its request is running until this has been handed to
+/// the connection or dropped.
+struct OwedBody {
+    body: Body,
+    _running: Arc<Running>,
+}
+
+impl HttpBody for OwedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        Pin::new(&mut self.body).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -579,30 +645,40 @@ async fn named(
     let method = request.method().clone();
     // A stream opened afresh is the listening one. So is a resumed one whose
     // last event's ID names no request.
-    let listens = request
-        .headers()
-        .get("last-event-id")
-        .and_then(|value| value.to_str().ok())
-        .is_none_or(|event| !event.contains('/'));
-    match sessions
-        .accept(&connection, &id, method == Method::POST)
-        .await
-    {
-        Ok(Some(running)) => {
-            request.extensions_mut().insert(Arc::new(running));
-        }
-        Ok(None) => {}
+    let listens = method == Method::GET
+        && request
+            .headers()
+            .get("last-event-id")
+            .and_then(|value| value.to_str().ok())
+            .is_none_or(|event| !event.contains('/'));
+    // An answer, to a POST or on a resumed stream, is owed until its body ends.
+    let owes = method == Method::POST || (method == Method::GET && !listens);
+    let running = match sessions.accept(&connection, &id, owes).await {
+        Ok(running) => running.map(Arc::new),
         Err(status) => return status.into_response(),
+    };
+    if let Some(running) = &running
+        && method == Method::POST
+    {
+        request.extensions_mut().insert(Arc::clone(running));
     }
     let response = next.run(request).await;
     if response.status().is_success() {
         if method == Method::DELETE {
             sessions.deleted(&id).await;
-        } else if method == Method::GET && listens {
+        } else if listens {
             return sessions.listen(&connection, &id, response);
         }
     }
-    response
+    match running {
+        Some(running) => response.map(|body| {
+            Body::new(OwedBody {
+                body,
+                _running: running,
+            })
+        }),
+        None => response,
+    }
 }
 
 /// A request that names no session, and may open one.

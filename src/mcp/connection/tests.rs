@@ -73,16 +73,25 @@ async fn a_new_session_forgets_the_ones_that_ended_by_themselves() {
 
 #[cfg(unix)]
 mod served {
+    use std::future::Future;
     use std::num::NonZeroUsize;
+    use std::pin::Pin;
     use std::sync::Arc;
+    use std::task::{Context, Poll};
 
     use axum::Router;
+    use axum::body::{Body, Bytes, HttpBody};
+    use axum::extract::Request;
     use axum::middleware::from_fn_with_state;
+    use axum::response::Response;
+    use hyper::body::Frame;
     use rmcp::transport::streamable_http_server::{
-        StreamableHttpServerConfig, StreamableHttpService, session::SessionId,
+        StreamableHttpServerConfig, StreamableHttpService,
+        session::{SessionId, SessionManager},
     };
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
+    use tokio::sync::{mpsc, oneshot};
 
     use super::super::super::{DefuddleMcpServer, session_manager};
     use super::super::{ClientConnection, ClientListener, Sessions, hold_sessions};
@@ -113,6 +122,83 @@ mod served {
         }
         assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
         (socket, head)
+    }
+
+    /// A body that holds its answer until the test gives it.
+    struct Later(Option<oneshot::Receiver<&'static str>>);
+
+    impl HttpBody for Later {
+        type Data = Bytes;
+        type Error = oneshot::error::RecvError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            let Some(answer) = self.0.as_mut() else {
+                return Poll::Ready(None);
+            };
+            let answer = std::task::ready!(Pin::new(answer).poll(context));
+            self.0 = None;
+            Poll::Ready(Some(answer.map(|text| Frame::data(Bytes::from(text)))))
+        }
+    }
+
+    /// The handler has returned and the body of its answer is still open, then
+    /// the client's stream is cut. A proxy holds the connection open.
+    #[tokio::test]
+    async fn a_cut_session_that_is_owed_an_answer_makes_no_room() {
+        let manager = session_manager();
+        let sessions = Sessions::new(Arc::clone(&manager), NonZeroUsize::MIN);
+        let (arrive, mut arrived) = mpsc::unbounded_channel();
+        let handler = move |_: Request| {
+            let (answer, answered) = oneshot::channel();
+            arrive.send(answer).expect("the test is waiting");
+            std::future::ready(Response::new(Body::new(Later(Some(answered)))))
+        };
+        let router = Router::new()
+            .fallback(handler)
+            .layer(from_fn_with_state(Arc::clone(&sessions), hold_sessions))
+            .into_make_service_with_connect_info::<ClientConnection>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(ClientListener::new(listener), router)
+                .await
+                .expect("http server should run");
+        });
+        let (id, _worker) = manager.create_session().await.unwrap();
+        let session = format!("Mcp-Session-Id: {id}\r\n");
+
+        let (mut proxy, _) = request(address, "POST", &session, "").await;
+        let answer = arrived.recv().await.unwrap();
+        let (mut stream, _) = request(address, "GET", &session, "").await;
+        let _silent = arrived.recv().await.unwrap();
+        stream.get_mut().shutdown().await.unwrap();
+        // A reset ends the stream as well as an orderly close does.
+        let _ = stream.read_to_end(&mut Vec::new()).await;
+
+        let other = ClientConnection::default();
+        let (refused, _refused) = manager.create_session().await.unwrap();
+        sessions.join(&other, &refused);
+        assert!(
+            !sessions.admit(&refused).await,
+            "an owed answer was passed over"
+        );
+
+        answer.send("done").unwrap();
+        // The last chunk: the body is over and dropped.
+        let mut line = String::new();
+        while line != "0\r\n" {
+            line.clear();
+            assert_ne!(proxy.read_line(&mut line).await.unwrap(), 0, "it broke");
+        }
+        let (next, _next) = manager.create_session().await.unwrap();
+        sessions.join(&other, &next);
+        assert!(sessions.admit(&next).await, "the cut session made no room");
+        assert!(!manager.has_session(&id).await.unwrap());
+        server.abort();
+        let _ = server.await;
     }
 
     /// The POST's answer is resumed while its request still runs. It is not the

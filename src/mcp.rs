@@ -174,8 +174,9 @@ impl DefuddleMcpServer {
     ///
     /// Serve it with `axum::serve` on a [`ClientListener`], which tells it which
     /// connections carry each session; its type allows no other listener. At most
-    /// `max_sessions` are kept. A new client then ends the session that has been
-    /// without a connection the longest, or is refused.
+    /// `max_sessions` are kept. A new client then ends the session longest
+    /// without a connection, or else the one whose listening stream was cut
+    /// longest ago and that has sent nothing since, or is refused.
     #[must_use]
     pub fn streamable_http_router(
         path: &str,

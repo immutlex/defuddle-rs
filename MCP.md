@@ -98,9 +98,16 @@ No duration ends a session or a request. A session ends:
   is the event stream again when the ID names no request; the resumed answer of
   one `POST` is not;
 - to make room. `--max-sessions` is how many are kept; it has no default, and
-  without `--stateless` the server does not start without it. A new client
-  at the limit ends the session that has been without a connection the longest, and is
-  refused with `503` if every session has a connection or a running request.
+  without `--stateless` the server does not start without it.
+
+When that many are held and a new client comes, one session is ended: the one
+longest without a connection; if every one has a connection, the one whose
+listening stream was cut longest ago and that has sent nothing since (a proxy can
+keep its connection open for a client that is gone). A session with a running
+request, or whose answer to a request has not been handed to its connection, is
+never ended for room. A session that is listening, or that never listened and has
+a connection, is not ended either. When there is none to end, the new client is
+refused with `503`. No clock ends a session: the order of events decides.
 
 An ended session answers `404 Not Found`, and the client initializes again.
 
