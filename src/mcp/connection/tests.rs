@@ -284,6 +284,81 @@ mod served {
         }
     }
 
+    /// A server of at most one session, whose handler makes one unless the
+    /// request says otherwise, and says when a newcomer it holds has arrived.
+    async fn one_place() -> (
+        SocketAddr,
+        mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let manager = session_manager();
+        let sessions = Sessions::new(Arc::clone(&manager), NonZeroUsize::MIN);
+        let (arrive, arrived) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+        let workers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handler = move |request: Request| {
+            let (manager, arrive) = (Arc::clone(&manager), arrive.clone());
+            let workers = Arc::clone(&workers);
+            async move {
+                match request
+                    .headers()
+                    .get("x-newcomer")
+                    .and_then(|how| how.to_str().ok())
+                {
+                    Some("panic") => panic!("the newcomer's handler panics"),
+                    Some("none") => return StatusCode::OK.into_response(),
+                    Some("hold") => {
+                        let (release, released) = oneshot::channel();
+                        arrive.send(release).expect("the test is waiting");
+                        released.await.expect("the test releases");
+                    }
+                    _ => {}
+                }
+                let (id, worker) = manager.create_session().await.unwrap();
+                workers.lock().unwrap().push(worker);
+                [("mcp-session-id", id.to_string())].into_response()
+            }
+        };
+        let router = Router::new()
+            .fallback(handler)
+            .layer(from_fn_with_state(sessions, hold_sessions))
+            .into_make_service_with_connect_info::<ClientConnection>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(ClientListener::new(listener), router)
+                .await
+                .expect("http server should run");
+        });
+        (address, arrived, server)
+    }
+
+    #[tokio::test]
+    async fn a_newcomer_has_its_place_before_its_session_is_made() {
+        let (address, mut arrived, server) = one_place().await;
+        let mut first = send(address, "POST", "x-newcomer: hold\r\n", "").await;
+        let release = arrived.recv().await.unwrap();
+
+        let mut second = send(address, "POST", "", "").await;
+        expect(&mut second, 503).await;
+
+        release.send(()).unwrap();
+        expect(&mut first, 200).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_newcomer_that_makes_no_session_gives_its_place_back() {
+        let (address, _arrived, server) = one_place().await;
+        let mut panicked = send(address, "POST", "x-newcomer: panic\r\n", "").await;
+        expect(&mut panicked, 500).await;
+        let mut none = send(address, "POST", "x-newcomer: none\r\n", "").await;
+        expect(&mut none, 200).await;
+        let mut next = send(address, "POST", "", "").await;
+        let head = expect(&mut next, 200).await;
+        assert!(head.contains("mcp-session-id"), "{head}");
+        server.abort();
+    }
+
     #[tokio::test]
     async fn an_old_stream_cut_after_the_new_one_was_recorded_leaves_no_cut() {
         let mut held = Held::start().await;

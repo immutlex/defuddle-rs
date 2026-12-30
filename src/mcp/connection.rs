@@ -19,6 +19,9 @@
 //! never listened keeps its session whatever its GET is answered. An old
 //! stream's cut says nothing while another stream of the session is open.
 //!
+//! A new client takes its place before its session is made, and gives it back
+//! if none is made.
+//!
 //! A connection's end is recorded before its socket closes, so whatever the
 //! client does on seeing it closed comes after.
 //!
@@ -66,6 +69,8 @@ struct Kept {
     /// Orders the moments sessions were left without a connection, and the
     /// moments their listening streams were cut.
     order: u64,
+    /// Places taken by newcomers whose sessions are not recorded yet.
+    reserved: usize,
 }
 
 impl Kept {
@@ -304,6 +309,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientIo<S> {
     }
 }
 
+/// A newcomer's place, given back when this is dropped.
+struct Place(Arc<Sessions>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.kept().reserved -= 1;
+    }
+}
+
 /// Lives in a request's extensions for as long as the server works on it.
 struct Running {
     sessions: Arc<Sessions>,
@@ -527,6 +541,27 @@ impl Sessions {
         Some(id)
     }
 
+    /// Takes a place for a new session before the server makes one.
+    async fn claim(self: &Arc<Self>) -> Option<Place> {
+        let _gate = self.gate.lock().await;
+        let live = self.manager.sessions.read().await;
+        let mut kept = self.kept();
+        kept.sessions.retain(|id, _| live.contains_key(id));
+        let spare = kept
+            .sessions
+            .values()
+            .filter(|session| {
+                session.ended || session.unattended() || session.cut_since().is_some()
+            })
+            .count();
+        let free = self.max.get().saturating_sub(live.len());
+        if kept.reserved >= free + spare {
+            return None;
+        }
+        kept.reserved += 1;
+        Some(Place(Arc::clone(self)))
+    }
+
     /// Makes room for the new session `id`, or ends it and says it cannot.
     async fn admit(&self, id: &SessionId) -> bool {
         let _gate = self.gate.lock().await;
@@ -741,7 +776,18 @@ async fn opening(
     request: Request,
     next: Next,
 ) -> Response {
+    // Only a POST makes a session.
+    let place = if request.method() == Method::POST {
+        let Some(place) = sessions.claim().await else {
+            return (StatusCode::SERVICE_UNAVAILABLE, FULL).into_response();
+        };
+        Some(place)
+    } else {
+        None
+    };
     let task = tokio::spawn(async move {
+        // Given back when the task ends, however it ends.
+        let _place = place;
         let response = next.run(request).await;
         if let Some(id) = session_of(response.headers())
             && sessions.exists(&id).await
