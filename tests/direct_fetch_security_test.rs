@@ -60,6 +60,7 @@ async fn direct_fetch_refuses_every_address_that_is_not_public() -> Result<(), B
     for host in [
         "0.0.0.1",
         "255.255.255.255",
+        "192.88.99.1",
         "[::1]",
         "[::127.0.0.1]",
         "[::ffff:127.0.0.1]",
