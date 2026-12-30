@@ -117,3 +117,9 @@ WHY: a limit has no hidden default, and nothing is cut or skipped without saying
   test did not compile.
 - Same file, `a_full_store_drops_the_outcome_kept_longest_and_keeps_no_large_answer`. The assertions are the same: with
   one outcome a session, the one that makes way is still the one kept longest.
+
+## Why an outcome has no answer follows a colon
+
+- `tests/mcp_http_test.rs`, `a_full_store_drops_the_outcome_kept_longest_and_keeps_no_large_answer`. OLD:
+  `ended, with an error, answer too large to keep`. NEW: `ended, with an error: answer too large to keep`. WHY: the
+  message says how the call ended, then, after a colon, why no answer is kept.

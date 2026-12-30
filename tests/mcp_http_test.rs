@@ -981,7 +981,7 @@ async fn a_full_store_drops_the_outcome_kept_longest_and_keeps_no_large_answer()
         // Answered once the save is over.
         let (head, told) = outcome(&path, id).await;
         assert!(
-            told.contains("ended, with an error, answer too large to keep"),
+            told.contains("ended, with an error: answer too large to keep"),
             "{head:?} {told:?}"
         );
     }
@@ -1254,4 +1254,89 @@ async fn a_full_store_takes_from_the_session_that_holds_the_most() {
     assert!(head.starts_with("HTTP/1.1 404"), "{head:?}");
     let (head, _) = outcome_of(&server.path, &busy, "5").await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refused_write_makes_way_before_an_ended_one() {
+    use tokio::io::AsyncWriteExt;
+
+    let mut server = saving(&["--kept-outcomes", "1"]).await;
+    let quiet = server.session.clone();
+    let busy = initialize(&server.path).await;
+    saved(&mut server, &quiet, "4").await;
+    let mut socket = connect(&server.path).await;
+    // No Accept: the MCP service refuses it before any tool.
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nMcp-Session-Id: {busy}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{SAVE}",
+        SAVE.len(),
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let head = read_head(&mut socket).await;
+    assert!(head.starts_with("HTTP/1.1 406"), "{head:?}");
+
+    let (head, told) = outcome_of(&server.path, &quiet, "4").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head:?} {told:?}");
+    let (head, told) = outcome_of(&server.path, &busy, "4").await;
+    assert!(head.starts_with("HTTP/1.1 404"), "{head:?} {told:?}");
+}
+
+/// The first line of the answer to `request`, sent to `address`.
+async fn status_line(address: std::net::SocketAddr, request: &str) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let mut socket =
+        tokio::io::BufReader::new(tokio::net::TcpStream::connect(address).await.unwrap());
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut line = String::new();
+    socket.read_line(&mut line).await.unwrap();
+    line
+}
+
+/// An allowed origin that names no port takes any port, on both routes.
+#[tokio::test]
+async fn the_outcome_route_takes_the_origins_the_mcp_route_takes() {
+    let router = defuddle_rs::mcp::DefuddleMcpServer::streamable_http_router(
+        "/mcp",
+        StreamableHttpServerConfig::default().with_allowed_origins(["http://app.test"]),
+        None,
+        std::num::NonZeroUsize::MIN,
+        defuddle_rs::FetchLimits {
+            max_body_bytes: std::num::NonZeroUsize::new(4_194_304).unwrap(),
+            max_redirects: std::num::NonZeroUsize::new(5).unwrap(),
+        },
+        defuddle_rs::mcp::OutcomeLimits {
+            kept_outcomes: std::num::NonZeroUsize::MIN,
+            kept_outcome_bytes: std::num::NonZeroUsize::new(64).unwrap(),
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(defuddle_rs::mcp::ClientListener::new(listener), router)
+            .await
+            .expect("http server should run");
+    });
+    let post = |path: &str, origin: &str, body: &str| {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        )
+    };
+    let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#;
+    let asked = r#"{"sessionId":"none","requestId":4}"#;
+
+    let mcp = status_line(address, &post("/mcp", "http://app.test:8080", initialize)).await;
+    let taken = status_line(
+        address,
+        &post("/mcp/outcome", "http://app.test:8080", asked),
+    )
+    .await;
+    let other = status_line(address, &post("/mcp/outcome", "http://other.test", asked)).await;
+    server.abort();
+    let _ = server.await;
+
+    assert!(mcp.starts_with("HTTP/1.1 200"), "{mcp:?}");
+    assert!(taken.starts_with("HTTP/1.1 404"), "{taken:?}");
+    assert!(other.starts_with("HTTP/1.1 403"), "{other:?}");
 }
