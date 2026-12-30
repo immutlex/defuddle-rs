@@ -11,3 +11,10 @@ max_redirects = 5
 
 # Bytes of one incoming MCP message held in memory. A longer one is refused.
 max_message_bytes = 8388608
+
+# Outcomes of writes a sessionful HTTP server keeps, for a client that did not
+# have the answer. The one kept longest makes way.
+kept_outcomes = 256
+
+# Bytes of one answer kept in its outcome. A larger one is kept without it.
+kept_outcome_bytes = 65536

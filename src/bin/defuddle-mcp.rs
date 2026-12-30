@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
 use defuddle_rs::FetchLimits;
-use defuddle_rs::mcp::{ClientListener, DefuddleMcpServer};
+use defuddle_rs::mcp::{ClientListener, DefuddleMcpServer, OutcomeLimits};
 use rmcp::{
     ServiceExt,
     transport::{stdio, streamable_http_server::StreamableHttpServerConfig},
@@ -118,7 +118,7 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
     let Limits {
         fetch: limits,
         max_message_bytes,
-        report,
+        mut report,
     } = options.limits.chosen()?;
 
     let config = StreamableHttpServerConfig::default()
@@ -126,13 +126,19 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
         .with_max_request_body_bytes(max_message_bytes.get());
     // A limit is given exactly when there are sessions to limit.
     let service = match options.max_sessions {
-        Some(max_sessions) => DefuddleMcpServer::streamable_http_router(
-            &path,
-            config,
-            options.workspace_root,
-            max_sessions,
-            limits,
-        ),
+        Some(max_sessions) => {
+            // Only a server that keeps sessions keeps outcomes by them.
+            let (outcomes, said) = options.limits.outcomes()?;
+            report += &said;
+            DefuddleMcpServer::streamable_http_router(
+                &path,
+                config,
+                options.workspace_root,
+                max_sessions,
+                limits,
+                outcomes,
+            )
+        }
         None => {
             DefuddleMcpServer::stateless_http_router(&path, config, options.workspace_root, limits)
         }
@@ -231,6 +237,8 @@ struct LimitFlags {
     max_body_bytes: Option<NonZeroUsize>,
     max_redirects: Option<NonZeroUsize>,
     max_message_bytes: Option<NonZeroUsize>,
+    kept_outcomes: Option<NonZeroUsize>,
+    kept_outcome_bytes: Option<NonZeroUsize>,
 }
 
 impl LimitFlags {
@@ -244,6 +252,8 @@ impl LimitFlags {
             "--max-body-bytes" => &mut self.max_body_bytes,
             "--max-redirects" => &mut self.max_redirects,
             "--max-message-bytes" => &mut self.max_message_bytes,
+            "--kept-outcomes" => &mut self.kept_outcomes,
+            "--kept-outcome-bytes" => &mut self.kept_outcome_bytes,
             _ => return Ok(false),
         };
         *slot = Some(
@@ -252,6 +262,35 @@ impl LimitFlags {
                 .map_err(|error| format!("{flag}: {error}"))?,
         );
         Ok(true)
+    }
+
+    /// How many outcomes a sessionful server keeps and how large each may be,
+    /// and what the listening line says about that.
+    fn outcomes(&self) -> Result<(OutcomeLimits, String), Box<dyn Error>> {
+        let mut opened: Option<LimitsFile> = None;
+        let mut pick = |name: &str,
+                        operator: Option<NonZeroUsize>,
+                        from_file: fn(&LimitsFile) -> NonZeroUsize|
+         -> Result<(NonZeroUsize, String), Box<dyn Error>> {
+            let (value, source) = match (operator, &opened) {
+                (Some(value), _) => (value, "operator"),
+                (None, Some(file)) => (from_file(file), "file"),
+                (None, None) => (from_file(opened.insert(LimitsFile::load()?)), "file"),
+            };
+            Ok((value, format!(" {name}={value}({source})")))
+        };
+        let (kept_outcomes, kept) = pick("kept_outcomes", self.kept_outcomes, |file| {
+            file.kept_outcomes
+        })?;
+        let (kept_outcome_bytes, bytes) =
+            pick("kept_outcome_bytes", self.kept_outcome_bytes, |file| {
+                file.kept_outcome_bytes
+            })?;
+        let limits = OutcomeLimits {
+            kept_outcomes,
+            kept_outcome_bytes,
+        };
+        Ok((limits, kept + &bytes))
     }
 
     /// The operator's value of each limit, or else the file's. The file is
@@ -304,6 +343,8 @@ struct LimitsFile {
     max_body_bytes: NonZeroUsize,
     max_redirects: NonZeroUsize,
     max_message_bytes: NonZeroUsize,
+    kept_outcomes: NonZeroUsize,
+    kept_outcome_bytes: NonZeroUsize,
 }
 
 impl LimitsFile {
@@ -323,6 +364,8 @@ impl LimitsFile {
             max_body_bytes: need("max_body_bytes", file.max_body_bytes)?,
             max_redirects: need("max_redirects", file.max_redirects)?,
             max_message_bytes: need("max_message_bytes", file.max_message_bytes)?,
+            kept_outcomes: need("kept_outcomes", file.kept_outcomes)?,
+            kept_outcome_bytes: need("kept_outcome_bytes", file.kept_outcome_bytes)?,
         })
     }
 }
@@ -444,7 +487,7 @@ fn print_help() {
         "defuddle-mcp\n\n\
 Usage:\n  defuddle-mcp [stdio] [limits]\n  defuddle-mcp http [limits] [--bind ADDR | --listen-stdin] [--path PATH] (--max-sessions N | --stateless [--json-response])\n\n\
 Modes:\n  stdio   Run the MCP server over stdio (default)\n  http    Run the MCP server over streamable HTTP\n\n\
-Options:\n  --workspace-root DIR  Confine fetch_and_save_markdown and search_saved below this directory\n\nLimits (each overrides {LIMITS_FILE} beside the program, read for the values no flag gives):\n  --max-body-bytes N    Bytes of one fetched body or saved file held in memory\n  --max-redirects N     Redirects one fetch follows\n  --max-message-bytes N Bytes of one incoming MCP message held in memory\n\n\
+Options:\n  --workspace-root DIR  Confine fetch_and_save_markdown and search_saved below this directory\n\nLimits (each overrides {LIMITS_FILE} beside the program, read for the values no flag gives):\n  --max-body-bytes N    Bytes of one fetched body or saved file held in memory\n  --max-redirects N     Redirects one fetch follows\n  --max-message-bytes N Bytes of one incoming MCP message held in memory\n  --kept-outcomes N     Outcomes of writes a sessionful server keeps\n  --kept-outcome-bytes N Bytes of one answer kept in an outcome\n\n\
 HTTP options:\n  --bind ADDR         Listen address (default: {DEFAULT_BIND})\n  --listen-stdin      Serve an inherited Unix listening socket on stdin\n  --path PATH         HTTP mount path (default: {DEFAULT_PATH})\n  --stateless         Disable sessionful HTTP mode\n  --json-response     Return application/json in stateless mode\n  --max-sessions N    Sessions kept at once; required in sessionful mode, no default\n"
     );
 }

@@ -28,8 +28,9 @@ than `--max-body-bytes` are not searched and are listed in
 
 `--max-body-bytes` (one fetched body or saved file held in memory),
 `--max-redirects` and `--max-message-bytes` (one incoming MCP message held in
-memory) come from `defuddle-limits.toml` in the folder of the program; a flag
-overrides the file, so the flags in the examples below may be left out. No number
+memory), and `--kept-outcomes` and `--kept-outcome-bytes` of a sessionful HTTP
+server (below), come from `defuddle-limits.toml` in the folder of the program; a
+flag overrides the file, so the flags in the examples below may be left out. No number
 is compiled in. The file is opened for a value no flag gives; then a missing
 file, a missing or unknown key and 0 are each refused by name before anything
 starts, so copy the file with the program. The HTTP
@@ -109,12 +110,9 @@ No duration ends a session or a request. A session ends:
 - on the client's `DELETE`;
 - when its event stream (`GET`) ends together with its last connection. A client
   whose stream has ended and that goes on posting, like one that only posts,
-  keeps its session between connections. A session is not ended this way while
-  it is owed a write's outcome: until an event stream has carried the call's
-  response or error and come to its end, or the client has cancelled the call. An
-  answer the server has already sent on a stream the client lost cannot be
-  fetched again, so that session is kept until a cancel, a `DELETE` or a
-  restart. A stream resumed with `Last-Event-ID`
+  keeps its session between connections. A session is not ended this way while a
+  call of it runs; a call runs until its tool is over, whether or not its client
+  is there. A stream resumed with `Last-Event-ID`
   is the event stream again when the ID names no request; the resumed answer of
   one `POST` is not. Until a listening `GET`'s stream is recorded the session
   counts as running, and recording it forgets an earlier cut. A `GET` whose
@@ -133,6 +131,26 @@ request, or whose answer to a request has not been handed to its connection, is
 never ended for room. A session that is listening, or that never listened and has
 a connection, is not ended either. When there is none to end, the new client is
 refused with `503`. No clock ends a session: the order of events decides.
+
+### A write's outcome
+
+A client that did not have the answer to a write (a call of a tool not marked
+read-only) reads it with `POST <path>/outcome` (by default `/mcp/outcome`) and
+the body `{"sessionId": "<Mcp-Session-Id>", "requestId": <the call's JSON-RPC id>}`.
+Like the MCP endpoint it asks for no sign-in: the session ID is what only its
+client knows. It works after the session has ended, and a read of a write that
+still runs is answered when the write ends.
+
+- `200` `{"state":"ended","error":…,"answer":…}`: the JSON-RPC response or error.
+- `200` `{"state":"ended","error":…,"message":…}`: it ended, with success or with
+  an error, and the answer was too large to keep.
+- `404` `{"state":"not kept",…}`: no outcome is kept under this id. This does not
+  say that nothing was written.
+
+Outcomes are held in memory and never logged. At most `kept_outcomes`
+(`--kept-outcomes`) are kept, the one kept longest making way, each with an
+answer of at most `kept_outcome_bytes` (`--kept-outcome-bytes`). After a restart
+none is kept. A stateless server keeps none.
 
 An ended session answers `404 Not Found`, and the client initializes again.
 

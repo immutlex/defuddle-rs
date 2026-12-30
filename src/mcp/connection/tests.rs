@@ -468,26 +468,21 @@ mod served {
         held.post(200).await;
     }
 
-    /// Without the owed outcome the newcomer is given the room.
+    /// A write still counted once its request is over leaves no room.
     #[tokio::test]
-    async fn a_write_whose_answer_never_reached_the_client_keeps_its_session() {
+    async fn a_write_over_without_its_answer_delivered_gives_up_its_place() {
         let mut held = Held::start().await;
         let (client, mut call) = held.save().await;
         leave(client).await;
         // The server has given the request up.
         call.status.closed().await;
 
-        assert!(
-            !held.admits_another().await,
-            "an owed write was passed over"
-        );
-        assert!(held.manager.has_session(&held.id).await.unwrap());
+        assert!(held.admits_another().await, "a write that is over was kept");
+        assert!(!held.manager.has_session(&held.id).await.unwrap());
     }
 
-    /// Without the owed outcome the session goes with its client's last
-    /// connection.
     #[tokio::test]
-    async fn a_listening_client_owed_a_write_keeps_its_session() {
+    async fn a_listening_client_gone_mid_write_loses_its_session_when_the_write_ends() {
         let mut held = Held::start().await;
         let (stream, _end) = held.listen().await;
         let (client, mut call) = held.save().await;
@@ -496,14 +491,11 @@ mod served {
         // The server has given the request up.
         call.status.closed().await;
 
-        assert!(
-            !held.admits_another().await,
-            "a session owed a write was ended"
-        );
-        assert!(held.manager.has_session(&held.id).await.unwrap());
+        assert!(held.admits_another().await, "there was no room");
+        assert!(!held.manager.has_session(&held.id).await.unwrap());
     }
 
-    /// Without the release on a 4xx the write stays owed and there is no room.
+    /// A refused write that stayed counted would leave no room.
     #[tokio::test]
     async fn a_refused_write_owes_nothing() {
         let mut held = Held::start().await;
@@ -599,7 +591,7 @@ mod served {
     /// The handler has returned and the body of its answer is still open, then
     /// the client's stream is cut. A proxy holds the connection open.
     #[tokio::test]
-    async fn a_cut_session_that_is_owed_an_answer_makes_no_room() {
+    async fn a_cut_session_whose_answer_is_on_its_way_makes_no_room() {
         let manager = session_manager();
         let sessions = Sessions::new(Arc::clone(&manager), NonZeroUsize::MIN, LIMIT);
         let (arrive, mut arrived) = mpsc::unbounded_channel();
@@ -635,7 +627,7 @@ mod served {
         sessions.join(&other, &refused);
         assert!(
             !sessions.admit(&refused).await,
-            "an owed answer was passed over"
+            "an answer on its way was passed over"
         );
 
         answer.send("done").unwrap();

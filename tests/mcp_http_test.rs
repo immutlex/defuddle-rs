@@ -25,6 +25,10 @@ async fn streamable_http_server_lists_defuddle_tools() -> Result<(), Box<dyn Err
             max_body_bytes: std::num::NonZeroUsize::new(4_194_304).unwrap(),
             max_redirects: std::num::NonZeroUsize::new(5).unwrap(),
         },
+        defuddle_rs::mcp::OutcomeLimits {
+            kept_outcomes: std::num::NonZeroUsize::MIN,
+            kept_outcome_bytes: std::num::NonZeroUsize::MIN,
+        },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -525,6 +529,10 @@ async fn an_embedded_server_keeps_to_its_session_limit() -> Result<(), Box<dyn E
             max_body_bytes: std::num::NonZeroUsize::new(4_194_304).unwrap(),
             max_redirects: std::num::NonZeroUsize::new(5).unwrap(),
         },
+        defuddle_rs::mcp::OutcomeLimits {
+            kept_outcomes: std::num::NonZeroUsize::MIN,
+            kept_outcome_bytes: std::num::NonZeroUsize::MIN,
+        },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
@@ -675,6 +683,10 @@ async fn a_closing_stream_is_known_before_its_socket_closes() {
         defuddle_rs::FetchLimits {
             max_body_bytes: std::num::NonZeroUsize::new(4_194_304).unwrap(),
             max_redirects: std::num::NonZeroUsize::new(5).unwrap(),
+        },
+        defuddle_rs::mcp::OutcomeLimits {
+            kept_outcomes: std::num::NonZeroUsize::MIN,
+            kept_outcome_bytes: std::num::NonZeroUsize::MIN,
         },
     );
     let server = tokio::spawn(async move {
@@ -869,4 +881,120 @@ async fn a_cut_session_that_has_sent_something_since_is_not_ended() {
 
     assert!(head.starts_with("HTTP/1.1 503"), "{head:?} {body:?}");
     assert!(ping_on(&mut proxy, &id).await.contains("200"));
+}
+
+/// A call that saves a page: a write.
+#[cfg(unix)]
+const SAVE: &str = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fetch_and_save_markdown","arguments":{"url":"https://approved.example/article","output_path":"a.md"}}}"#;
+
+/// Starts a save for `session` whose client goes away once its fetch runs, and
+/// returns the broker's end of that fetch, which is over when this is dropped.
+#[cfg(unix)]
+async fn abandoned_save(
+    path: &std::path::Path,
+    broker: &tokio::net::UnixListener,
+    session: &str,
+) -> tokio::net::UnixStream {
+    let mut client = connect(path).await;
+    send(&mut client, "POST", Some(session), false, SAVE).await;
+    let (fetching, _) = broker.accept().await.unwrap();
+    leave(client).await;
+    fetching
+}
+
+/// `POST /mcp/outcome` for request 4 of `session`.
+#[cfg(unix)]
+async fn outcome(path: &std::path::Path, session: &str) -> (String, String) {
+    use tokio::io::AsyncWriteExt;
+
+    let mut socket = connect(path).await;
+    let body = format!(r#"{{"sessionId":"{session}","requestId":4}}"#);
+    let request = format!(
+        "POST /mcp/outcome HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len(),
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let head = read_head(&mut socket).await;
+    let told = read_body(&mut socket, &head).await;
+    (head, told)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_write_whose_client_vanished_gives_up_its_place_and_is_read_by_its_id() {
+    let broker_dir = tempfile::tempdir().unwrap();
+    let broker_path = broker_dir.path().join("broker.sock");
+    let broker = tokio::net::UnixListener::bind(&broker_path).unwrap();
+    let workspace = broker_dir.path().to_str().unwrap();
+    let (_child, path, _dir) = sessionful_server(
+        &["--max-sessions", "2", "--workspace-root", workspace],
+        Some(&broker_path),
+    );
+    let mut sessions = Vec::new();
+    let mut fetches = Vec::new();
+    for _ in 0..2 {
+        let id = initialize(&path).await;
+        fetches.push(abandoned_save(&path, &broker, &id).await);
+        sessions.push(id);
+    }
+    let (head, body) = exchange(&mut connect(&path).await, None, true, INITIALIZE).await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head:?} {body:?}");
+
+    // Each fetch fails, which ends its save.
+    drop(fetches);
+
+    for id in &sessions {
+        let (head, told) = outcome(&path, id).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head:?} {told:?}");
+        assert!(
+            told.starts_with(r#"{"state":"ended","error":true,"answer":"#),
+            "{told:?}"
+        );
+    }
+    initialize(&path).await;
+    initialize(&path).await;
+    let (head, body) = exchange(&mut connect(&path).await, Some(&sessions[0]), true, PING).await;
+    assert!(head.starts_with("HTTP/1.1 404"), "{head:?}");
+    assert!(body.contains("POST <endpoint>/outcome"), "{body:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_full_store_drops_the_outcome_kept_longest_and_keeps_no_large_answer() {
+    let broker_dir = tempfile::tempdir().unwrap();
+    let broker_path = broker_dir.path().join("broker.sock");
+    let broker = tokio::net::UnixListener::bind(&broker_path).unwrap();
+    let workspace = broker_dir.path().to_str().unwrap();
+    let (_child, path, _dir) = sessionful_server(
+        &[
+            "--max-sessions",
+            "8",
+            "--workspace-root",
+            workspace,
+            "--kept-outcomes",
+            "1",
+            "--kept-outcome-bytes",
+            "1",
+        ],
+        Some(&broker_path),
+    );
+    let first = initialize(&path).await;
+    let second = initialize(&path).await;
+    for id in [&first, &second] {
+        drop(abandoned_save(&path, &broker, id).await);
+        // Answered once the save is over.
+        let (head, told) = outcome(&path, id).await;
+        assert!(
+            told.contains("ended, with an error, answer too large to keep"),
+            "{head:?} {told:?}"
+        );
+    }
+
+    let (head, told) = outcome(&path, &first).await;
+
+    assert!(head.starts_with("HTTP/1.1 404"), "{head:?} {told:?}");
+    assert!(
+        told.contains("does not say that nothing was written"),
+        "{told:?}"
+    );
 }

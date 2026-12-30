@@ -5,9 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use axum::Extension;
 use axum::Router;
 use axum::extract::connect_info::IntoMakeServiceWithConnectInfo;
 use axum::middleware::from_fn_with_state;
+use axum::routing::post;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use rmcp::{
@@ -26,8 +28,19 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 mod connection;
+mod outcomes;
 mod saved_search;
 pub use connection::{ClientConnection, ClientIo, ClientListener, ClientSocket};
+
+/// How many outcomes of writes a sessionful server keeps, for clients that did
+/// not have the answer, and how large the answer kept in one may be.
+#[derive(Debug, Clone, Copy)]
+pub struct OutcomeLimits {
+    /// The one kept longest makes way.
+    pub kept_outcomes: NonZeroUsize,
+    /// A larger answer is kept as ended, without it.
+    pub kept_outcome_bytes: NonZeroUsize,
+}
 
 /// A streamable HTTP server, served by `axum::serve` on a [`ClientListener`].
 pub type HttpServer = IntoMakeServiceWithConnectInfo<Router, ClientConnection>;
@@ -180,6 +193,9 @@ impl DefuddleMcpServer {
     /// `max_sessions` are kept. A new client then ends the session longest
     /// without a connection, or else the one whose listening stream was cut
     /// longest ago and that has sent nothing since, or is refused.
+    ///
+    /// What a write came to is read with `POST <path>/outcome` and
+    /// `{"sessionId": ..., "requestId": ...}`, as `outcome_limits` keeps it.
     #[must_use]
     pub fn streamable_http_router(
         path: &str,
@@ -187,6 +203,7 @@ impl DefuddleMcpServer {
         workspace_root: Option<PathBuf>,
         max_sessions: NonZeroUsize,
         limits: FetchLimits,
+        outcome_limits: OutcomeLimits,
     ) -> HttpServer {
         let manager = session_manager();
         let sessions = connection::Sessions::new(
@@ -195,9 +212,20 @@ impl DefuddleMcpServer {
             config.max_request_body_bytes,
         );
         let config = config.with_legacy_session_mode(true);
-        Router::new()
+        let outcomes = outcomes::Outcomes::new(
+            outcome_limits.kept_outcomes,
+            outcome_limits.kept_outcome_bytes,
+        );
+        let mcp = Router::new()
             .nest_service(path, Self::service(config, workspace_root, manager, limits))
             .layer(from_fn_with_state(sessions, connection::hold_sessions))
+            .layer(Extension(Arc::clone(&outcomes)));
+        Router::new()
+            .route(
+                &format!("{}/outcome", path.trim_end_matches('/')),
+                post(outcomes::read).with_state(outcomes),
+            )
+            .fallback_service(mcp)
             .into_make_service_with_connect_info::<ClientConnection>()
     }
 
@@ -472,17 +500,27 @@ impl ServerHandler for DefuddleMcpServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
+        mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         // The router lets go of the request before the tool runs. Kept here, the
         // session counts as running until the tool is over, client or no client.
-        let _running = context
-            .extensions
-            .get::<axum::http::request::Parts>()
-            .and_then(|parts| parts.extensions.get::<Arc<connection::Running>>())
-            .cloned();
+        let parts = context.extensions.get_mut::<axum::http::request::Parts>();
+        let (running, write) = match parts {
+            Some(parts) => (
+                parts.extensions.remove::<Arc<connection::Running>>(),
+                parts.extensions.remove::<Arc<outcomes::Write>>(),
+            ),
+            None => (None, None),
+        };
         let call = ToolCallContext::new(self, request, context);
-        self.tool_router.call(call).await
+        let result = self.tool_router.call(call).await;
+        // The session first, so that whoever reads the outcome finds its place
+        // free.
+        drop(running);
+        if let Some(write) = write {
+            write.answered(&result);
+        }
+        result
     }
 
     fn get_info(&self) -> ServerInfo {

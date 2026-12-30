@@ -91,3 +91,19 @@ WHY: a limit has no hidden default, and nothing is cut or skipped without saying
 - `src/mcp/connection/delivery_tests.rs`, `only_the_answers_own_empty_resume_lets_it_go`, now
   `an_empty_resume_releases_nothing`. OLD: the answer's own empty resume left nothing owed. NEW: the write is
   still owed. WHY: the call was still running. An answer is owed until a stream has carried it, or a cancel.
+
+## A write holds its session only while it runs
+
+- `src/mcp/connection/tests.rs`, `a_write_whose_answer_never_reached_the_client_keeps_its_session`, now
+  `a_write_over_without_its_answer_delivered_gives_up_its_place`. OLD: there was no room. NEW: there is. WHY: a client
+  that vanished mid-write held its place until a restart; the outcome is kept to be read instead.
+- Same file, `a_listening_client_owed_a_write_keeps_its_session`, now
+  `a_listening_client_gone_mid_write_loses_its_session_when_the_write_ends`. OLD: the session stayed. NEW: it ends.
+  WHY: same.
+- Same file, `a_cut_session_that_is_owed_an_answer_makes_no_room`, renamed
+  `a_cut_session_whose_answer_is_on_its_way_makes_no_room`. The assertion is the same.
+- `src/mcp/connection/delivery_tests.rs`, `an_answer_is_owed_until_a_stream_carries_it`,
+  `an_answer_cut_into_single_bytes_is_still_found`, `a_cancelled_call_is_owed_no_more` and
+  `an_empty_resume_releases_nothing`, removed. OLD: they asserted what was owed to a client and when a stream delivered
+  it. NEW: nothing is owed to a client; `tests/mcp_http_test.rs` reads outcomes by id. WHY: same.
+
