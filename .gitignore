@@ -14,3 +14,4 @@ __pycache__/
 demo/.venv/
 .codex
 bindings/python/defuddle/*.so
+bindings/python/defuddle/defuddle_rs.py

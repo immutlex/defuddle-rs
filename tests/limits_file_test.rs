@@ -22,18 +22,18 @@ fn alone(limits: Option<&str>) -> (tempfile::TempDir, PathBuf) {
 #[test]
 fn an_unusable_limits_file_is_refused_by_name_before_anything_starts() {
     let cases = [
-        (None, "defuddle-limits.toml"),
+        (None, &["defuddle-limits.toml"][..]),
         (
             Some(SHIPPED.replace("max_redirects = 5\n", "")),
-            "max_redirects",
+            &["missing field `max_redirects`"][..],
         ),
         (
             Some(SHIPPED.replace("max_redirects =", "max_redirect =")),
-            "max_redirect",
+            &["max_redirect"][..],
         ),
         (
             Some(SHIPPED.replace("max_redirects = 5", "max_redirects = 0")),
-            "max_redirects = 0",
+            &["max_redirects = 0", "nonzero"][..],
         ),
     ];
     for (limits, named) in cases {
@@ -46,8 +46,29 @@ fn an_unusable_limits_file_is_refused_by_name_before_anything_starts() {
             .output()
             .unwrap();
         let diagnostic = String::from_utf8(output.stderr).unwrap();
-        assert!(!output.status.success(), "{named}: {diagnostic}");
-        assert!(diagnostic.contains(named), "{named}: {diagnostic}");
+        assert!(!output.status.success(), "{named:?}: {diagnostic}");
+        for named in named {
+            assert!(diagnostic.contains(named), "{named}: {diagnostic}");
+        }
+    }
+}
+
+#[test]
+fn the_refusal_of_a_missing_limit_names_no_other() {
+    let (_folder, program) = alone(Some("max_body_bytes = 1024\nmax_message_bytes = 1024\n"));
+    let output = Command::new(program)
+        .arg("stdio")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let diagnostic = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success(), "{diagnostic}");
+    assert!(
+        diagnostic.contains("missing field `max_redirects`"),
+        "{diagnostic}"
+    );
+    for other in ["max_body_bytes", "max_message_bytes"] {
+        assert!(!diagnostic.contains(other), "{other}: {diagnostic}");
     }
 }
 

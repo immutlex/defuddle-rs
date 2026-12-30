@@ -242,6 +242,10 @@ mod inherited {
                 "{response}"
             );
         }
+        let response = session.search(json!({"query": " \t ", "limit": 0})).await?;
+        let refusal = response.to_string();
+        assert!(refusal.contains("at least one word"), "{refusal}");
+        assert!(refusal.contains("limit must be at least 1"), "{refusal}");
         for index in 0..51 {
             std::fs::write(root.join(format!("quota-{index:02}.md")), "capacity")?;
         }
@@ -433,30 +437,24 @@ async fn search_saved_finds_a_brokered_loopback_page_saved_over_stdio() -> Resul
 
 #[tokio::test]
 async fn a_zero_flag_is_refused_by_name() -> Result<(), Box<dyn Error>> {
-    for (arguments, named) in [
-        (
-            &["stdio", "--max-message-bytes", "0"],
-            &["--max-message-bytes"],
-        ),
-        (
-            &["stdio", "--max-body-bytes", "0", "--max-redirects", "5"],
-            &["--max-body-bytes"],
-        ),
-        (
-            &["stdio", "--max-body-bytes", "1024", "--max-redirects", "0"],
-            &["--max-redirects"],
-        ),
-    ] {
+    let limits = ["--max-body-bytes", "--max-redirects", "--max-message-bytes"];
+    let stdio = limits.map(|flag| (vec!["stdio"], flag));
+    let http = limits.map(|flag| (vec!["http", "--stateless"], flag));
+    for (mut arguments, flag) in stdio
+        .into_iter()
+        .chain(http)
+        .chain([(vec!["http"], "--max-sessions")])
+    {
+        arguments.extend([flag, "0"]);
         let output = binary()
-            .args(arguments)
+            .args(&arguments)
             .stdin(std::process::Stdio::null())
             .output()
             .await?;
         assert!(!output.status.success(), "{arguments:?}");
         let diagnostic = String::from_utf8(output.stderr)?;
-        for flag in named {
-            assert!(diagnostic.contains(flag), "{flag}: {diagnostic}");
-        }
+        assert!(diagnostic.contains(flag), "{flag}: {diagnostic}");
+        assert!(diagnostic.contains("zero"), "{flag}: {diagnostic}");
     }
     Ok(())
 }

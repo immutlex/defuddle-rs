@@ -305,7 +305,7 @@ impl DefuddleMcpServer {
 
     #[tool(
         name = "fetch_and_save_markdown",
-        description = "Fetch a URL over HTTP, extract markdown, and write it directly to output_path on disk. Returns a short confirmation — no markdown in the response."
+        description = "Fetch a URL over HTTP, extract markdown, and write it directly to output_path on disk. Markdown longer than --max-body-bytes is refused and not written. Returns a short confirmation — no markdown in the response."
     )]
     pub async fn fetch_and_save_markdown(
         &self,
@@ -349,6 +349,17 @@ impl DefuddleMcpServer {
         let frontmatter = format!("---\n{frontmatter}---\n\n");
         let content = format!("{frontmatter}{}", parsed.content_markdown);
         let bytes = content.len();
+        let max_body_bytes = self.limits.max_body_bytes.get();
+        if bytes > max_body_bytes {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "refusing workspace output {output_path}: {bytes} bytes of Markdown are over \
+                     max_body_bytes, {max_body_bytes} (--max-body-bytes), which search_saved \
+                     could not read; nothing was written"
+                ),
+                None,
+            ));
+        }
         let root = workspace_root.to_owned();
         let output = PathBuf::from(output_path);
         let prepared = Arc::new(prepare_workspace_write(root, output, content).await?);

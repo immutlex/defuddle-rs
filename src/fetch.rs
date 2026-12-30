@@ -1,14 +1,16 @@
 //! HTTP fetch through Kagmus's broker, with an optional standalone direct-fetch feature.
 
+use std::io::Write;
 #[cfg(feature = "direct-fetch")]
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use flate2::read::MultiGzDecoder;
+use flate2::write::MultiGzDecoder;
 #[cfg(unix)]
 use http_body_util::BodyExt;
 use hyper::StatusCode;
+use hyper::header::{CONTENT_ENCODING, HeaderMap, LOCATION};
 use url::Url;
 
 use crate::DefuddleError;
@@ -29,7 +31,7 @@ pub struct FetchLimits {
 struct FetchResponse {
     status: StatusCode,
     location: Option<String>,
-    content_encoding: Option<String>,
+    /// Decoded. Empty unless the status is a success: no other body is read.
     body: Vec<u8>,
 }
 
@@ -74,12 +76,9 @@ pub(crate) async fn get_with_broker(
             )));
         }
 
-        let body = decode_body(
-            response.content_encoding.as_deref(),
-            response.body,
-            max_body_bytes,
-        )?;
-        return Ok(String::from_utf8_lossy(&body).into_owned());
+        // A body that is not UTF-8 is the one case that is copied.
+        return Ok(String::from_utf8(response.body)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()));
     }
 
     unreachable!("redirect loop returns or errors")
@@ -197,53 +196,182 @@ async fn fetch_via_broker(
     )))
 }
 
-#[cfg(unix)]
-async fn collect_response(
-    response: hyper::Response<hyper::body::Incoming>,
-    max_body_bytes: usize,
-) -> Result<FetchResponse, DefuddleError> {
-    use hyper::header::{CONTENT_ENCODING, LOCATION};
-
-    let status = response.status();
-    let location = response
-        .headers()
+fn location_of(headers: &HeaderMap) -> Result<Option<String>, DefuddleError> {
+    headers
         .get(LOCATION)
         .map(|value| {
             value.to_str().map(str::to_owned).map_err(|error| {
                 DefuddleError::Fetch(format!("invalid redirect Location header: {error}"))
             })
         })
-        .transpose()?;
-    let content_encoding = response
-        .headers()
-        .get(CONTENT_ENCODING)
-        .map(|value| {
-            value.to_str().map(str::to_owned).map_err(|error| {
-                DefuddleError::Fetch(format!("invalid Content-Encoding header: {error}"))
-            })
-        })
-        .transpose()?;
+        .transpose()
+}
 
-    let mut body = Vec::new();
+/// The coding a response body is in.
+#[derive(Debug, Clone, Copy)]
+enum Coding {
+    Identity,
+    Gzip,
+}
+
+/// Reads every `Content-Encoding` header of a response: each may list several
+/// codings, and only `identity` changes nothing.
+fn coding_of(headers: &HeaderMap) -> Result<Coding, DefuddleError> {
+    let mut applied = Vec::new();
+    for value in headers.get_all(CONTENT_ENCODING) {
+        let value = value.to_str().map_err(|error| {
+            DefuddleError::Fetch(format!("invalid Content-Encoding header: {error}"))
+        })?;
+        applied.extend(
+            value
+                .split(',')
+                .map(|coding| coding.trim().to_ascii_lowercase())
+                .filter(|coding| !coding.is_empty() && coding != "identity"),
+        );
+    }
+    match applied.as_slice() {
+        [] => Ok(Coding::Identity),
+        [coding] if coding == "gzip" => Ok(Coding::Gzip),
+        _ => Err(DefuddleError::Fetch(format!(
+            "unsupported response Content-Encoding {:?}",
+            applied.join(", ")
+        ))),
+    }
+}
+
+/// Bytes that are never more, held or reserved, than `max`.
+struct Bounded {
+    bytes: Vec<u8>,
+    max: usize,
+    /// A write was refused for passing `max`.
+    over: bool,
+}
+
+impl Write for Bounded {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+        let held = self.bytes.len();
+        if chunk.len() > self.max - held {
+            self.over = true;
+            return Err(std::io::Error::other("body limit"));
+        }
+        let needed = held + chunk.len();
+        if needed > self.bytes.capacity() {
+            let capacity = self.bytes.capacity().saturating_mul(2);
+            self.bytes
+                .reserve_exact(capacity.clamp(needed, self.max) - held);
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The body of a successful response, decoded as it arrives, so that what was
+/// received is never held beside what it decodes to.
+struct Body {
+    received: usize,
+    sink: Sink,
+}
+
+enum Sink {
+    Identity(Bounded),
+    Gzip(Box<MultiGzDecoder<Bounded>>),
+}
+
+fn over_limit(what: &str, max_body_bytes: usize) -> DefuddleError {
+    DefuddleError::Fetch(format!(
+        "{what} body limit of {max_body_bytes} bytes (--max-body-bytes) exceeded"
+    ))
+}
+
+fn gzip_error(decoded: &Bounded, error: std::io::Error) -> DefuddleError {
+    if decoded.over {
+        over_limit("response", decoded.max)
+    } else {
+        DefuddleError::Fetch(format!("decode gzip response body: {error}"))
+    }
+}
+
+impl Body {
+    fn new(coding: Coding, max_body_bytes: usize) -> Self {
+        let held = Bounded {
+            bytes: Vec::new(),
+            max: max_body_bytes,
+            over: false,
+        };
+        Self {
+            received: 0,
+            sink: match coding {
+                Coding::Identity => Sink::Identity(held),
+                Coding::Gzip => Sink::Gzip(Box::new(MultiGzDecoder::new(held))),
+            },
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> Result<(), DefuddleError> {
+        let (what, max) = match &self.sink {
+            Sink::Identity(held) => ("response", held.max),
+            Sink::Gzip(decoder) => ("encoded response", decoder.get_ref().max),
+        };
+        if chunk.len() > max - self.received {
+            return Err(over_limit(what, max));
+        }
+        self.received += chunk.len();
+        match &mut self.sink {
+            Sink::Identity(held) => held
+                .write_all(chunk)
+                .map_err(|_| over_limit("response", max)),
+            Sink::Gzip(decoder) => decoder
+                .write_all(chunk)
+                .map_err(|error| gzip_error(decoder.get_ref(), error)),
+        }
+    }
+
+    fn finish(self) -> Result<Vec<u8>, DefuddleError> {
+        match self.sink {
+            Sink::Identity(held) => Ok(held.bytes),
+            Sink::Gzip(mut decoder) => {
+                decoder
+                    .try_finish()
+                    .map_err(|error| gzip_error(decoder.get_ref(), error))?;
+                Ok(std::mem::take(&mut decoder.get_mut().bytes))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn collect_response(
+    response: hyper::Response<hyper::body::Incoming>,
+    max_body_bytes: usize,
+) -> Result<FetchResponse, DefuddleError> {
+    let status = response.status();
+    let location = location_of(response.headers())?;
+    if !status.is_success() {
+        return Ok(FetchResponse {
+            status,
+            location,
+            body: Vec::new(),
+        });
+    }
+
+    let mut body = Body::new(coding_of(response.headers())?, max_body_bytes);
     let mut incoming = response.into_body();
     while let Some(frame) = incoming.frame().await {
         let frame =
             frame.map_err(|error| DefuddleError::Fetch(format!("read response body: {error}")))?;
         if let Ok(chunk) = frame.into_data() {
-            if chunk.len() > max_body_bytes - body.len() {
-                return Err(DefuddleError::Fetch(format!(
-                    "encoded response body limit of {max_body_bytes} bytes (--max-body-bytes) exceeded"
-                )));
-            }
-            body.extend_from_slice(&chunk);
+            body.push(&chunk)?;
         }
     }
 
     Ok(FetchResponse {
         status,
         location,
-        content_encoding,
-        body,
+        body: body.finish()?,
     })
 }
 
@@ -254,7 +382,13 @@ async fn collect_response(
 fn http_client_builder() -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder()
         .pool_idle_timeout(None)
-        .retry(reqwest::retry::never());
+        .retry(reqwest::retry::never())
+        // The limit counts what is decoded here, whatever features another
+        // crate turns on.
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate();
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     let builder = builder.tcp_user_timeout(None);
     builder
@@ -317,40 +451,24 @@ async fn fetch_direct(url: &Url, max_body_bytes: usize) -> Result<FetchResponse,
         })?;
     let status = StatusCode::from_u16(response.status().as_u16())
         .map_err(|error| DefuddleError::Fetch(format!("invalid response status: {error}")))?;
-    let location = response
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .map(|value| {
-            value.to_str().map(str::to_owned).map_err(|error| {
-                DefuddleError::Fetch(format!("invalid redirect Location header: {error}"))
-            })
-        })
-        .transpose()?;
-    let content_encoding = response
-        .headers()
-        .get(reqwest::header::CONTENT_ENCODING)
-        .map(|value| {
-            value.to_str().map(str::to_owned).map_err(|error| {
-                DefuddleError::Fetch(format!("invalid Content-Encoding header: {error}"))
-            })
-        })
-        .transpose()?;
-    let mut body = Vec::new();
+    let location = location_of(response.headers())?;
+    if !status.is_success() {
+        return Ok(FetchResponse {
+            status,
+            location,
+            body: Vec::new(),
+        });
+    }
+    let mut body = Body::new(coding_of(response.headers())?, max_body_bytes);
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         DefuddleError::Fetch(format!("read direct response body for {url}: {error}"))
     })? {
-        if chunk.len() > max_body_bytes - body.len() {
-            return Err(DefuddleError::Fetch(format!(
-                "encoded response body limit of {max_body_bytes} bytes (--max-body-bytes) exceeded"
-            )));
-        }
-        body.extend_from_slice(&chunk);
+        body.push(&chunk)?;
     }
     Ok(FetchResponse {
         status,
         location,
-        content_encoding,
-        body,
+        body: body.finish()?,
     })
 }
 
@@ -398,42 +516,4 @@ fn validate_resolved_address(address: IpAddr) -> Result<(), DefuddleError> {
     } else {
         Ok(())
     }
-}
-
-fn decode_body(
-    content_encoding: Option<&str>,
-    body: Vec<u8>,
-    max_body_bytes: usize,
-) -> Result<Vec<u8>, DefuddleError> {
-    let normalized = content_encoding
-        .unwrap_or("identity")
-        .trim()
-        .to_ascii_lowercase();
-    let decoded = match normalized.as_str() {
-        "" | "identity" => body,
-        "gzip" => {
-            use std::io::Read;
-
-            let decoder = MultiGzDecoder::new(body.as_slice());
-            let mut decoded = Vec::new();
-            decoder
-                .take((max_body_bytes as u64).saturating_add(1))
-                .read_to_end(&mut decoded)
-                .map_err(|error| {
-                    DefuddleError::Fetch(format!("decode gzip response body: {error}"))
-                })?;
-            decoded
-        }
-        other => {
-            return Err(DefuddleError::Fetch(format!(
-                "unsupported response Content-Encoding {other:?}"
-            )));
-        }
-    };
-    if decoded.len() > max_body_bytes {
-        return Err(DefuddleError::Fetch(format!(
-            "response body limit of {max_body_bytes} bytes (--max-body-bytes) exceeded"
-        )));
-    }
-    Ok(decoded)
 }

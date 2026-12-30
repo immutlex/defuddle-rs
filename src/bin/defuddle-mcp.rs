@@ -20,12 +20,20 @@ const LIMITS_FILE: &str = "defuddle-limits.toml";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        None => run_stdio(std::iter::empty()).await?,
-        Some("stdio") => run_stdio(args).await?,
-        Some("http") => run_http(args).await?,
+    let mut args = std::env::args().skip(1).peekable();
+    match args.peek().map(String::as_str) {
+        Some("stdio") => {
+            args.next();
+            run_stdio(args).await?;
+        }
+        Some("http") => {
+            args.next();
+            run_http(args).await?;
+        }
         Some("--help") | Some("-h") | Some("help") => print_help(),
+        // stdio is the mode when none is named, so its options may come first.
+        None => run_stdio(args).await?,
+        Some(option) if option.starts_with('-') => run_stdio(args).await?,
         Some(other) => {
             eprintln!("unknown mode: {other}\n");
             print_help();
@@ -217,7 +225,8 @@ struct HttpOptions {
 }
 
 /// The limits the command line has given; the limits file has the others.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LimitFlags {
     max_body_bytes: Option<NonZeroUsize>,
     max_redirects: Option<NonZeroUsize>,
@@ -282,8 +291,7 @@ struct Limits {
 
 /// The limits file shipped in the folder of the program. No number in it is
 /// compiled in.
-#[derive(Debug, Clone, Copy, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy)]
 struct LimitsFile {
     max_body_bytes: NonZeroUsize,
     max_redirects: NonZeroUsize,
@@ -291,14 +299,23 @@ struct LimitsFile {
 }
 
 impl LimitsFile {
-    /// Reads the file beside the running program, links resolved.
+    /// Reads the file beside the running program, links resolved. It must
+    /// have every limit; the refusal of one that is missing names that one.
     fn load() -> Result<Self, Box<dyn Error>> {
         let path = std::env::current_exe()?
             .canonicalize()?
             .with_file_name(LIMITS_FILE);
         let refused = |reason: String| format!("limits file {}: {reason}", path.display());
         let text = std::fs::read_to_string(&path).map_err(|error| refused(error.to_string()))?;
-        Ok(toml::from_str(&text).map_err(|error| refused(error.to_string()))?)
+        let file: LimitFlags = toml::from_str(&text).map_err(|error| refused(error.to_string()))?;
+        let need = |name: &str, value: Option<NonZeroUsize>| {
+            value.ok_or_else(|| refused(format!("missing field `{name}`")))
+        };
+        Ok(Self {
+            max_body_bytes: need("max_body_bytes", file.max_body_bytes)?,
+            max_redirects: need("max_redirects", file.max_redirects)?,
+            max_message_bytes: need("max_message_bytes", file.max_message_bytes)?,
+        })
     }
 }
 

@@ -2,7 +2,8 @@
 # (--max-body-bytes, ...) overrides one. Every value is a whole number above 0.
 
 # Bytes of one fetched page or saved Markdown file held in memory, after
-# decompression. A longer page is refused; a longer file is listed, not searched.
+# decompression. A longer page is refused and longer Markdown is not saved; a
+# longer file that is already there is listed, not searched.
 max_body_bytes = 4194304
 
 # Redirects one fetch follows before it is refused.

@@ -74,14 +74,15 @@ impl Search {
             .collect();
         terms.sort_unstable();
         terms.dedup();
+        let mut refused = Vec::new();
         if terms.is_empty() {
-            return Err(ErrorData::invalid_params(
-                "query must contain at least one word",
-                None,
-            ));
+            refused.push("query must contain at least one word");
         }
         if request.limit == 0 {
-            return Err(ErrorData::invalid_params("limit must be at least 1", None));
+            refused.push("limit must be at least 1");
+        }
+        if !refused.is_empty() {
+            return Err(ErrorData::invalid_params(refused.join("; "), None));
         }
         Ok(Self {
             terms,
