@@ -2,7 +2,7 @@ use std::error::Error;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use defuddle_rs::mcp::DefuddleMcpServer;
+use defuddle_rs::mcp::{ClientListener, DefuddleMcpServer};
 use rmcp::{
     ServiceExt,
     transport::{stdio, streamable_http_server::StreamableHttpServerConfig},
@@ -65,7 +65,8 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
             let listener = UnixListener::from(fd);
             listener.local_addr()?;
             listener.set_nonblocking(true)?;
-            axum::serve(tokio::net::UnixListener::from_std(listener)?, service).await?;
+            let listener = ClientListener::new(tokio::net::UnixListener::from_std(listener)?);
+            axum::serve(listener, service).await?;
             return Ok(());
         }
         #[cfg(not(unix))]
@@ -77,7 +78,7 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
 
     eprintln!("defuddle-mcp serving streamable HTTP on http://{bind}{path}");
 
-    axum::serve(listener, service).await?;
+    axum::serve(ClientListener::new(listener), service).await?;
     Ok(())
 }
 

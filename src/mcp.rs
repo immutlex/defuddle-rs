@@ -27,9 +27,9 @@ use url::Url;
 
 mod connection;
 mod saved_search;
-pub use connection::ClientConnection;
+pub use connection::{ClientConnection, ClientIo, ClientListener, ClientSocket};
 
-/// A streamable HTTP server, ready for `axum::serve`.
+/// A streamable HTTP server, served by `axum::serve` on a [`ClientListener`].
 pub type HttpServer = IntoMakeServiceWithConnectInfo<Router, ClientConnection>;
 pub use saved_search::{SearchSavedRequest, SearchSavedResponse};
 
@@ -172,8 +172,8 @@ impl DefuddleMcpServer {
 
     /// The sessionful streamable HTTP server mounted at `path`.
     ///
-    /// Serve it with `axum::serve`: it tells the server which connections carry
-    /// each session, and there is no way to serve it without that. At most
+    /// Serve it with `axum::serve` on a [`ClientListener`], which tells it which
+    /// connections carry each session; its type allows no other listener. At most
     /// `max_sessions` are kept. A new client then ends the session that has been
     /// without a connection the longest, or is refused.
     #[must_use]

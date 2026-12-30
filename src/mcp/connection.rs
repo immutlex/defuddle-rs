@@ -3,8 +3,12 @@
 //! sessions, a new client's need for the room. No duration ends one.
 //!
 //! A session with a running request is never ended to make room.
+//!
+//! A connection's end is recorded before its socket closes, so whatever the
+//! client does on seeing it closed comes after.
 
 use std::collections::{HashMap, HashSet};
+use std::io::IoSlice;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,11 +20,12 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::serve::IncomingStream;
+use axum::serve::{IncomingStream, Listener};
 use hyper::body::Frame;
 use rmcp::transport::streamable_http_server::session::{
     SessionId, SessionManager, local::LocalSessionManager,
 };
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const FULL: &str = "session capacity exceeded: each of the --max-sessions sessions has a \
@@ -70,7 +75,146 @@ pub struct ClientConnection(Arc<Mutex<Held>>);
 #[derive(Default)]
 struct Held {
     ids: HashSet<SessionId>,
+    /// The listening streams it carries now.
+    streams: HashMap<u64, SessionId>,
+    opened: u64,
+    closed: bool,
     sessions: Option<Arc<Sessions>>,
+}
+
+impl ClientConnection {
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The connection is ending: its streams are cut and its sessions left.
+    fn close(&self) {
+        let mut held = self.held();
+        held.closed = true;
+        let Some(sessions) = held.sessions.clone() else {
+            return;
+        };
+        let cut: Vec<_> = held.streams.drain().map(|(_, id)| (id, true)).collect();
+        let left: Vec<_> = held.ids.drain().collect();
+        sessions.over(&cut, &left);
+    }
+
+    /// One of its listening streams is over: it came to its own end, or was cut.
+    fn stream_over(&self, stream: u64, cut: bool) {
+        let mut held = self.held();
+        let id = held.streams.remove(&stream);
+        if let (Some(id), Some(sessions)) = (id, held.sessions.as_ref()) {
+            sessions.over(&[(id, cut)], &[]);
+        }
+    }
+}
+
+/// What a client connection runs over.
+pub trait ClientSocket: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    /// Asks the operating system to report a peer that vanished without closing.
+    fn keep_alive(&self) {}
+}
+
+impl ClientSocket for tokio::net::TcpStream {
+    fn keep_alive(&self) {
+        // With no duration ending a session, the operating system's keepalive
+        // is what reports such a peer.
+        set_keep_alive(self);
+    }
+}
+
+#[cfg(unix)]
+impl ClientSocket for tokio::net::UnixStream {}
+
+/// The listener a server from this crate is served on: `axum::serve` it around
+/// a TCP or Unix listener. It says when each connection ends, before its socket
+/// closes.
+pub struct ClientListener<L>(L);
+
+impl<L> ClientListener<L> {
+    pub fn new(listener: L) -> Self {
+        Self(listener)
+    }
+}
+
+impl<L> Listener for ClientListener<L>
+where
+    L: Listener,
+    L::Io: ClientSocket,
+{
+    type Io = ClientIo<L::Io>;
+    type Addr = L::Addr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (io, address) = self.0.accept().await;
+        io.keep_alive();
+        let connection = ClientConnection::default();
+        (ClientIo { io, connection }, address)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
+/// A connection accepted by a [`ClientListener`].
+pub struct ClientIo<S> {
+    io: S,
+    connection: ClientConnection,
+}
+
+impl<S> Drop for ClientIo<S> {
+    /// Runs before `io` is dropped, which closes the socket.
+    fn drop(&mut self) {
+        self.connection.close();
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ClientIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(context, buffer)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ClientIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(context, buffer)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffers: &[IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(context, buffers)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.connection.close();
+        Pin::new(&mut self.io).poll_shutdown(context)
+    }
 }
 
 /// Lives in a request's extensions for as long as the server works on it.
@@ -98,29 +242,43 @@ impl Sessions {
     }
 
     fn join(self: &Arc<Self>, connection: &ClientConnection, id: &SessionId) {
-        let mut held = connection.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = connection.held();
         held.sessions.get_or_insert_with(|| Arc::clone(self));
-        if held.ids.insert(id.clone()) {
-            self.kept()
-                .sessions
-                .entry(id.clone())
-                .or_default()
-                .connections += 1;
+        let mut kept = self.kept();
+        if held.closed {
+            // The client hung up while its session was being made.
+            kept.departures += 1;
+            let departure = kept.departures;
+            kept.sessions.entry(id.clone()).or_default().left = departure;
+        } else if held.ids.insert(id.clone()) {
+            kept.sessions.entry(id.clone()).or_default().connections += 1;
         }
     }
 
-    fn leave(self: &Arc<Self>, id: &SessionId) {
+    /// Records that listening streams are over and connections have left their
+    /// sessions: the streams first, then the leaving, and each session is
+    /// judged once, under one lock.
+    fn over(self: &Arc<Self>, streams: &[(SessionId, bool)], left: &[SessionId]) {
         let mut kept = self.kept();
-        kept.departures += 1;
-        let departure = kept.departures;
-        if let Some(session) = kept.sessions.get_mut(id) {
-            session.connections -= 1;
-            if session.connections == 0 {
-                session.left = departure;
+        for (id, cut) in streams {
+            if let Some(session) = kept.sessions.get_mut(id) {
+                session.listening -= 1;
+                session.cut |= cut;
             }
         }
-        drop(kept);
-        self.settle(id);
+        for id in left {
+            kept.departures += 1;
+            let departure = kept.departures;
+            if let Some(session) = kept.sessions.get_mut(id) {
+                session.connections -= 1;
+                if session.connections == 0 {
+                    session.left = departure;
+                }
+            }
+        }
+        for id in streams.iter().map(|(id, _)| id).chain(left) {
+            self.settle(&mut kept, id);
+        }
     }
 
     /// Accepts a request that names `id`, or answers that the session is over.
@@ -132,7 +290,7 @@ impl Sessions {
     ) -> Result<Option<Running>, StatusCode> {
         let _gate = self.gate.lock().await;
         let exists = self.exists(id).await;
-        let mut held = connection.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = connection.held();
         let mut kept = self.kept();
         if kept.sessions.get(id).is_some_and(|session| session.ended) {
             return Err(StatusCode::NOT_FOUND);
@@ -141,7 +299,7 @@ impl Sessions {
             return Ok(None);
         }
         held.sessions.get_or_insert_with(|| Arc::clone(self));
-        let first = held.ids.insert(id.clone());
+        let first = !held.closed && held.ids.insert(id.clone());
         let session = kept.sessions.entry(id.clone()).or_default();
         session.connections += usize::from(first);
         // The client goes on, whatever became of its stream.
@@ -158,19 +316,38 @@ impl Sessions {
     }
 
     /// The session is listening for as long as `response`'s stream is open.
-    fn listen(self: &Arc<Self>, id: &SessionId, response: Response) -> Response {
-        let Some(session) = self.kept().sessions.get_mut(id).map(|session| {
-            session.listening += 1;
-            session.listened = true;
-            Listening {
-                sessions: Arc::clone(self),
-                id: id.clone(),
-                finished: false,
-            }
-        }) else {
+    fn listen(
+        self: &Arc<Self>,
+        connection: &ClientConnection,
+        id: &SessionId,
+        response: Response,
+    ) -> Response {
+        let mut held = connection.held();
+        let mut kept = self.kept();
+        let Some(session) = kept.sessions.get_mut(id) else {
             return response;
         };
-        response.map(|body| Body::new(ListeningBody { body, session }))
+        session.listened = true;
+        if held.closed {
+            // Its connection ended before the stream could be carried.
+            session.cut = true;
+            self.settle(&mut kept, id);
+            return response;
+        }
+        session.listening += 1;
+        held.opened += 1;
+        let stream = held.opened;
+        held.streams.insert(stream, id.clone());
+        let carried = Listening {
+            connection: connection.clone(),
+            stream,
+        };
+        response.map(|body| {
+            Body::new(ListeningBody {
+                body,
+                session: carried,
+            })
+        })
     }
 
     fn forget(&self, id: &SessionId) {
@@ -178,11 +355,9 @@ impl Sessions {
     }
 
     /// Ends the session if its listening client has gone.
-    fn settle(self: &Arc<Self>, id: &SessionId) {
-        match self.kept().sessions.get_mut(id) {
-            Some(session) if (session.listening > 0 || session.cut) && session.unattended() => {
-                session.ended = true;
-            }
+    fn settle(self: &Arc<Self>, kept: &mut Kept, id: &SessionId) {
+        match kept.sessions.get_mut(id) {
+            Some(session) if session.cut && session.unattended() => session.ended = true,
             _ => return,
         }
         // Without a runtime the server is being torn down, sessions and all.
@@ -239,23 +414,18 @@ impl Sessions {
 
 /// Held by the body of a listening stream.
 struct Listening {
-    sessions: Arc<Sessions>,
-    id: SessionId,
-    finished: bool,
+    connection: ClientConnection,
+    stream: u64,
 }
 
 impl Drop for Listening {
     fn drop(&mut self) {
-        if let Some(session) = self.sessions.kept().sessions.get_mut(&self.id) {
-            session.listening -= 1;
-            // Dropped unfinished, it was cut.
-            session.cut |= !self.finished;
-        }
-        self.sessions.settle(&self.id);
+        // Still carried when its body is dropped, it was cut.
+        self.connection.stream_over(self.stream, true);
     }
 }
 
-/// A listening stream's body, which knows whether it came to its own end.
+/// A listening stream's body, which says when it comes to its own end.
 struct ListeningBody {
     body: Body,
     session: Listening,
@@ -271,28 +441,21 @@ impl HttpBody for ListeningBody {
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         let frame = Pin::new(&mut self.body).poll_frame(context);
         if matches!(frame, Poll::Ready(None | Some(Err(_)))) {
-            self.session.finished = true;
+            self.session
+                .connection
+                .stream_over(self.session.stream, false);
         }
         frame
     }
 }
 
-impl Drop for Held {
-    fn drop(&mut self) {
-        if let Some(sessions) = self.sessions.take() {
-            for id in self.ids.drain() {
-                sessions.leave(&id);
-            }
-        }
-    }
-}
-
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(session) = self.sessions.kept().sessions.get_mut(&self.id) {
+        let mut kept = self.sessions.kept();
+        if let Some(session) = kept.sessions.get_mut(&self.id) {
             session.running -= 1;
         }
-        self.sessions.settle(&self.id);
+        self.sessions.settle(&mut kept, &self.id);
     }
 }
 
@@ -309,8 +472,7 @@ pub(super) async fn hold_sessions(
     mut request: Request,
     next: Next,
 ) -> Response {
-    // Taken out of the request, so that nothing downstream can keep the
-    // connection alive past its end.
+    // Taken out of the request: nothing downstream needs it.
     let connection = request
         .extensions_mut()
         .remove::<ConnectInfo<ClientConnection>>()
@@ -351,7 +513,7 @@ async fn named(
         } else if method == Method::GET && (!resumed || sessions.has_listened(&id)) {
             // A stream opened afresh says this client is listening; a resumed
             // one does if the client has listened before.
-            return sessions.listen(&id, response);
+            return sessions.listen(&connection, &id, response);
         }
     }
     response
@@ -385,24 +547,18 @@ async fn opening(
     })
 }
 
-impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for ClientConnection {
-    fn connect_info(stream: IncomingStream<'_, tokio::net::TcpListener>) -> Self {
-        // With no duration ending a session, the operating system's keepalive
-        // is what reports a peer that vanished without closing.
-        keep_alive(stream.io());
-        Self::default()
+impl<L> Connected<IncomingStream<'_, ClientListener<L>>> for ClientConnection
+where
+    L: Listener,
+    L::Io: ClientSocket,
+{
+    fn connect_info(stream: IncomingStream<'_, ClientListener<L>>) -> Self {
+        stream.io().connection.clone()
     }
 }
 
 #[cfg(unix)]
-impl Connected<IncomingStream<'_, tokio::net::UnixListener>> for ClientConnection {
-    fn connect_info(_: IncomingStream<'_, tokio::net::UnixListener>) -> Self {
-        Self::default()
-    }
-}
-
-#[cfg(unix)]
-fn keep_alive(stream: &tokio::net::TcpStream) {
+fn set_keep_alive(stream: &tokio::net::TcpStream) {
     use std::os::fd::AsRawFd;
 
     let on: libc::c_int = 1;
@@ -424,7 +580,7 @@ fn keep_alive(stream: &tokio::net::TcpStream) {
 }
 
 #[cfg(windows)]
-fn keep_alive(stream: &tokio::net::TcpStream) {
+fn set_keep_alive(stream: &tokio::net::TcpStream) {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{SO_KEEPALIVE, SOCKET, SOL_SOCKET, setsockopt};
 
