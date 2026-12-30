@@ -27,3 +27,11 @@
 - OLD: `a_session_lasts_while_one_of_its_connections_does` posted only.
 - NEW: `a_listening_session_lasts_while_one_of_its_connections_does` opens and
   closes an event stream while another connection stays.
+
+## Browser smoke tests
+
+- OLD: a Playwright test failed after 120 seconds, and so did waiting for the
+  static server.
+- NEW: neither has a limit; the server is waited for by its own "listening"
+  line or its exit, and a server already on the port now fails the run.
+- WHY: an elapsed time does not decide whether a test passes.

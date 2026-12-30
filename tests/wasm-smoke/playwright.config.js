@@ -1,25 +1,18 @@
 const { defineConfig } = require('@playwright/test');
-const path = require('path');
 
 module.exports = defineConfig({
   testDir: '.',
   testMatch: ['wasm.spec.js', 'app-host-parity.spec.js'],
   reporter: 'list',
-  // Outer emergency backstop for a hung test; nothing passes or advances on it.
-  timeout: 120000,
-  // An expectation waits for the state itself.
+  // No duration ends a test or an expectation: each waits for a page event.
+  // The CI job's limit is the outer backstop.
+  timeout: 0,
   expect: { timeout: 0 },
   use: {
     baseURL: 'http://127.0.0.1:4173',
     browserName: 'chromium',
     headless: true,
   },
-  webServer: {
-    command: 'node static-server.cjs 4173 ../..',
-    cwd: path.resolve(__dirname),
-    url: 'http://127.0.0.1:4173/tests/wasm-smoke/',
-    reuseExistingServer: true,
-    // Outer emergency backstop for a server that never answers.
-    timeout: 120000,
-  },
+  // Not `webServer`: there a timeout of 0 means Playwright's 60 seconds.
+  globalSetup: './global-setup.js',
 });
