@@ -532,7 +532,10 @@ impl Drop for HeldSocket {
 }
 
 #[cfg(unix)]
-impl defuddle_rs::mcp::ClientSocket for HeldSocket {}
+impl defuddle_rs::mcp::ClientSocket for HeldSocket {
+    /// A Unix socket: there is nothing to ask for.
+    fn keep_alive(&self) {}
+}
 
 #[cfg(unix)]
 impl tokio::io::AsyncRead for HeldSocket {
@@ -682,4 +685,25 @@ async fn a_stream_the_server_ends_leaves_the_session_without_its_client() {
     leave(posts).await;
 
     assert!(ping(&path, &id).await.contains("200"));
+}
+
+/// A resume of the listening stream is listening, whether or not this server saw
+/// the stream it resumes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_resumed_listening_stream_counts_as_listening() {
+    use tokio::io::AsyncWriteExt;
+
+    let (_child, path, _dir) = sessionful_server(&["--max-sessions", "8"], None);
+    let id = initialize(&path).await;
+    let mut resumed = connect(&path).await;
+    // An event ID that names no request is the listening stream's.
+    let request = format!(
+        "GET /mcp HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nMcp-Session-Id: {id}\r\nLast-Event-ID: 0\r\n\r\n"
+    );
+    resumed.write_all(request.as_bytes()).await.unwrap();
+    assert!(read_head(&mut resumed).await.starts_with("HTTP/1.1 200"));
+    leave(resumed).await;
+
+    assert!(ping(&path, &id).await.contains("404"));
 }

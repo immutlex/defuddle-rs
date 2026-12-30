@@ -94,13 +94,18 @@ No duration ends a session or a request. A session ends:
 - on the client's `DELETE`;
 - when its event stream (`GET`) ends together with its last connection. A client
   whose stream has ended and that goes on posting, like one that only posts,
-  keeps its session between connections;
+  keeps its session between connections. A stream resumed with `Last-Event-ID`
+  is the event stream again when the ID names no request; the resumed answer of
+  one `POST` is not;
 - to make room. `--max-sessions` is how many are kept; it has no default, and
   without `--stateless` the server does not start without it. A new client
   at the limit ends the session that has been without a connection the longest, and is
   refused with `503` if every session has a connection or a running request.
 
 An ended session answers `404 Not Found`, and the client initializes again.
+
+An embedder that serves its own transport implements `ClientSocket::keep_alive`
+for it. A transport over TCP, such as TLS, passes the call on to its socket.
 
 ## Notes
 
