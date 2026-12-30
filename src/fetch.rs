@@ -228,6 +228,19 @@ async fn collect_response(
     })
 }
 
+/// The one place an HTTP client is built in this repository. No duration ends
+/// a request: the library's idle-pool and unacknowledged-data clocks are off,
+/// nothing is replayed, and TCP keepalive stays on.
+#[cfg(feature = "direct-fetch")]
+fn http_client_builder() -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder()
+        .pool_idle_timeout(None)
+        .retry(reqwest::retry::never());
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    let builder = builder.tcp_user_timeout(None);
+    builder
+}
+
 #[cfg(feature = "direct-fetch")]
 async fn fetch_direct(url: &Url) -> Result<FetchResponse, DefuddleError> {
     use reqwest::header::ACCEPT_ENCODING as REQWEST_ACCEPT_ENCODING;
@@ -263,7 +276,7 @@ async fn fetch_direct(url: &Url) -> Result<FetchResponse, DefuddleError> {
         })
     })?;
 
-    let client = reqwest::Client::builder()
+    let client = http_client_builder()
         .no_proxy()
         .redirect(Policy::none())
         .resolve(host, address)

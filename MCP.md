@@ -87,6 +87,12 @@ Example URL:
 http://127.0.0.1:8080/mcp
 ```
 
+### Session lifetime
+
+No duration ends a session or a request. A session ends when the last
+connection that carried it ends, or on `DELETE`. A client that closes every
+connection between requests gets `404 Not Found` and initializes again.
+
 ## Notes
 
 - `fetch_and_parse_url` is native/server-side, so it is not blocked by browser CORS.

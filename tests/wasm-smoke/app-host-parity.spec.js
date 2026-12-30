@@ -17,7 +17,7 @@ async function mountHosted(page, baseURL, appPath = APP_PATH) {
   <body><iframe id="app" title="Defuddle browser parser" src="${appPath}" style="width:1280px;height:900px;border:0"></iframe></body>
 </html>`);
   const frame = page.frameLocator('#app');
-  await expect(frame.locator('#wasm-state')).toHaveText('Ready', { timeout: 30000 });
+  await expect(frame.locator('#wasm-state')).toHaveText('Ready');
   return {
     frame,
     sendCommand: (command, scope, requestId = `req-${Date.now()}-${Math.random()}`) =>
@@ -55,17 +55,17 @@ test('standalone mode persists drafts under defuddle_rs_browser_state across rel
   page.on('pageerror', (err) => errors.push(err.message));
 
   await page.goto(`${baseURL}${APP_PATH}`, { waitUntil: 'domcontentloaded' });
-  await expect(page.locator('#wasm-state')).toHaveText('Ready', { timeout: 30000 });
+  await expect(page.locator('#wasm-state')).toHaveText('Ready');
 
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: 'domcontentloaded' });
-  await expect(page.locator('#wasm-state')).toHaveText('Ready', { timeout: 30000 });
+  await expect(page.locator('#wasm-state')).toHaveText('Ready');
 
   await expect(page.locator('#html-input')).toHaveValue('');
   await page.locator('#mode-html').click();
   await page.locator('#html-input').fill('<p>Standalone persisted draft</p>');
   await page.reload({ waitUntil: 'domcontentloaded' });
-  await expect(page.locator('#wasm-state')).toHaveText('Ready', { timeout: 30000 });
+  await expect(page.locator('#wasm-state')).toHaveText('Ready');
   await expect(page.locator('#html-input')).toHaveValue('<p>Standalone persisted draft</p>');
 
   await page.locator('#load-sample').click();
@@ -335,7 +335,7 @@ test('scopeGeneration drops stale async file import after scope change', async (
 
 test('preview-frame allowlist sanitizer strips active markup and unsafe links while preserving raw parser outputs', async ({ page, baseURL }) => {
   await page.goto(`${baseURL}${APP_PATH}`, { waitUntil: 'domcontentloaded' });
-  await expect(page.locator('#wasm-state')).toHaveText('Ready', { timeout: 30000 });
+  await expect(page.locator('#wasm-state')).toHaveText('Ready');
   const frame = page;
 
   const hostileHtml = `<!DOCTYPE html>

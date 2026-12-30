@@ -1,8 +1,7 @@
 use std::error::Error;
 use std::path::PathBuf;
 
-use axum::Router;
-use defuddle_rs::mcp::DefuddleMcpServer;
+use defuddle_rs::mcp::{ClientConnection, DefuddleMcpServer};
 use rmcp::{
     ServiceExt,
     transport::{stdio, streamable_http_server::StreamableHttpServerConfig},
@@ -43,19 +42,11 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
     let options = HttpOptions::parse(args)?;
     let path = normalize_path(&options.path);
 
-    let mut config = StreamableHttpServerConfig::default()
+    let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(!options.stateless)
         .with_json_response(options.json_response);
-    if options.listen_stdin {
-        config = config.with_sse_keep_alive(None);
-    }
-    let service = match options.workspace_root {
-        Some(root) => {
-            DefuddleMcpServer::streamable_http_service_with_workspace_root(config, Some(root))
-        }
-        None => DefuddleMcpServer::streamable_http_service(config),
-    };
-    let router = Router::new().nest_service(&path, service);
+    let service = DefuddleMcpServer::streamable_http_router(&path, config, options.workspace_root)
+        .into_make_service_with_connect_info::<ClientConnection>();
     if options.listen_stdin {
         #[cfg(unix)]
         {
@@ -67,7 +58,7 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
             let listener = UnixListener::from(fd);
             listener.local_addr()?;
             listener.set_nonblocking(true)?;
-            axum::serve(tokio::net::UnixListener::from_std(listener)?, router).await?;
+            axum::serve(tokio::net::UnixListener::from_std(listener)?, service).await?;
             return Ok(());
         }
         #[cfg(not(unix))]
@@ -79,7 +70,7 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
 
     eprintln!("defuddle-mcp serving streamable HTTP on http://{bind}{path}");
 
-    axum::serve(listener, router).await?;
+    axum::serve(listener, service).await?;
     Ok(())
 }
 

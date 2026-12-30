@@ -2,7 +2,10 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
+use axum::Router;
+use axum::middleware::from_fn_with_state;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use rmcp::{
@@ -20,7 +23,9 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+mod connection;
 mod saved_search;
+pub use connection::ClientConnection;
 pub use saved_search::{SearchSavedRequest, SearchSavedResponse};
 
 fn nullable_object_schema(_: &mut rmcp::schemars::SchemaGenerator) -> rmcp::schemars::Schema {
@@ -175,6 +180,32 @@ impl DefuddleMcpServer {
         config: StreamableHttpServerConfig,
         workspace_root: Option<PathBuf>,
     ) -> StreamableHttpService<Self, LocalSessionManager> {
+        Self::service(config, workspace_root, session_manager())
+    }
+
+    /// The streamable HTTP server mounted at `path`, ending each session with
+    /// the last connection that carries it.
+    #[must_use]
+    pub fn streamable_http_router(
+        path: &str,
+        config: StreamableHttpServerConfig,
+        workspace_root: Option<PathBuf>,
+    ) -> Router {
+        let manager = session_manager();
+        let sessions = connection::Sessions::new(Arc::clone(&manager));
+        let workspace_root = workspace_root
+            .or_else(|| std::env::var_os("DEFUDDLE_WORKSPACE_ROOT").map(PathBuf::from));
+        Router::new()
+            .nest_service(path, Self::service(config, workspace_root, manager))
+            .layer(from_fn_with_state(sessions, connection::hold_sessions))
+    }
+
+    /// The one place the MCP HTTP service is built: its clocks are off.
+    fn service(
+        config: StreamableHttpServerConfig,
+        workspace_root: Option<PathBuf>,
+        manager: Arc<LocalSessionManager>,
+    ) -> StreamableHttpService<Self, LocalSessionManager> {
         let broker_socket = std::env::var_os("KAGMUS_BROKER_SOCKET").map(PathBuf::from);
         StreamableHttpService::new(
             move || {
@@ -183,10 +214,20 @@ impl DefuddleMcpServer {
                     broker_socket.clone(),
                 ))
             },
-            Arc::new(LocalSessionManager::default()),
-            config,
+            manager,
+            config.with_sse_keep_alive(None).with_sse_retry(None),
         )
     }
+}
+
+/// Sessions that no duration ends. Nothing is retained for a completed request.
+fn session_manager() -> Arc<LocalSessionManager> {
+    let mut manager = LocalSessionManager::default();
+    manager.session_config.keep_alive = None;
+    manager.session_config.init_timeout = None;
+    manager.session_config.sse_retry = None;
+    manager.session_config.completed_cache_ttl = Duration::ZERO;
+    Arc::new(manager)
 }
 
 #[tool_router(router = tool_router)]
