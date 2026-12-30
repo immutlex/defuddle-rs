@@ -12,6 +12,11 @@
 //! never listened and has a connection, is not ended either. When there is none
 //! to end, the new client is refused. The order of events decides, not a time.
 //!
+//! A listening GET counts from the moment it is accepted. Until its stream is
+//! recorded the session is running; recording it forgets an earlier cut; a GET
+//! that is dropped or answered with an error before that is a cut. An old
+//! stream's cut says nothing while another stream of the session is open.
+//!
 //! A connection's end is recorded before its socket closes, so whatever the
 //! client does on seeing it closed comes after.
 //!
@@ -351,7 +356,9 @@ impl Sessions {
             let moment = cut.then(|| kept.next());
             if let Some(session) = kept.sessions.get_mut(id) {
                 session.listening -= 1;
-                session.cut = moment.or(session.cut);
+                if session.listening == 0 {
+                    session.cut = moment.or(session.cut);
+                }
             }
         }
         for id in left {
@@ -406,26 +413,30 @@ impl Sessions {
         }))
     }
 
-    /// The session is listening for as long as `response`'s stream is open.
+    /// Records the stream `opening` was waiting for: the session is listening
+    /// for as long as `response`'s stream is open.
     fn listen(
-        self: &Arc<Self>,
+        &self,
         connection: &ClientConnection,
         id: &SessionId,
         response: Response,
+        mut opening: Opening,
     ) -> Response {
         let mut held = connection.held();
+        // A connection that has ended cannot carry the stream: `opening` marks
+        // the cut.
+        if held.closed {
+            return response;
+        }
         let mut kept = self.kept();
-        let moment = held.closed.then(|| kept.next());
         let Some(session) = kept.sessions.get_mut(id) else {
             return response;
         };
-        if moment.is_some() {
-            // Its connection ended before the stream could be carried.
-            session.cut = moment;
-            self.settle(&mut kept, id);
-            return response;
-        }
         session.listening += 1;
+        session.cut = None;
+        drop(kept);
+        // Handed over: nothing was cut, and the request is over.
+        drop(opening.0.take());
         held.opened += 1;
         let stream = held.opened;
         held.streams.insert(stream, id.clone());
@@ -530,6 +541,28 @@ impl Sessions {
             self.close(&spare).await;
         }
         true
+    }
+}
+
+/// A listening GET from the moment it is accepted until its stream is recorded,
+/// running until then. Dropped before that (the client gone, the stream reset,
+/// an error answered) it is a cut.
+struct Opening(Option<Running>);
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        let Some(running) = self.0.take() else {
+            return;
+        };
+        let mut kept = running.sessions.kept();
+        let moment = kept.next();
+        if let Some(session) = kept.sessions.get_mut(&running.id)
+            && session.listening == 0
+        {
+            session.cut = Some(moment);
+        }
+        drop(kept);
+        // `running` ends here, which ends the session if its client has gone.
     }
 }
 
@@ -652,10 +685,16 @@ async fn named(
             .and_then(|value| value.to_str().ok())
             .is_none_or(|event| !event.contains('/'));
     // An answer, to a POST or on a resumed stream, is owed until its body ends.
-    let owes = method == Method::POST || (method == Method::GET && !listens);
-    let running = match sessions.accept(&connection, &id, owes).await {
-        Ok(running) => running.map(Arc::new),
+    // A listening GET is running until its stream is recorded.
+    let runs = method == Method::POST || method == Method::GET;
+    let accepted = match sessions.accept(&connection, &id, runs).await {
+        Ok(running) => running,
         Err(status) => return status.into_response(),
+    };
+    let (running, opening) = if listens {
+        (None, Some(Opening(accepted)))
+    } else {
+        (accepted.map(Arc::new), None)
     };
     if let Some(running) = &running
         && method == Method::POST
@@ -666,8 +705,8 @@ async fn named(
     if response.status().is_success() {
         if method == Method::DELETE {
             sessions.deleted(&id).await;
-        } else if listens {
-            return sessions.listen(&connection, &id, response);
+        } else if let Some(opening) = opening {
+            return sessions.listen(&connection, &id, response, opening);
         }
     }
     match running {

@@ -74,6 +74,7 @@ async fn a_new_session_forgets_the_ones_that_ended_by_themselves() {
 #[cfg(unix)]
 mod served {
     use std::future::Future;
+    use std::net::SocketAddr;
     use std::num::NonZeroUsize;
     use std::pin::Pin;
     use std::sync::Arc;
@@ -82,12 +83,16 @@ mod served {
     use axum::Router;
     use axum::body::{Body, Bytes, HttpBody};
     use axum::extract::Request;
+    use axum::http::{Method, StatusCode};
     use axum::middleware::from_fn_with_state;
-    use axum::response::Response;
+    use axum::response::{IntoResponse, Response};
     use hyper::body::Frame;
     use rmcp::transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService,
-        session::{SessionId, SessionManager},
+        session::{
+            SessionId, SessionManager,
+            local::{LocalSessionManager, SessionTransport},
+        },
     };
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
@@ -99,19 +104,24 @@ mod served {
     const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#;
     const FETCH: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fetch_url_markdown","arguments":{"url":"https://approved.example/article"}}}"#;
 
-    /// Sends one request on a new connection and reads the response head.
-    async fn request(
-        address: std::net::SocketAddr,
+    /// Sends one request on a new connection.
+    async fn send(
+        address: SocketAddr,
         method: &str,
         extra: &str,
         body: &str,
-    ) -> (BufReader<TcpStream>, String) {
+    ) -> BufReader<TcpStream> {
         let mut socket = BufReader::new(TcpStream::connect(address).await.unwrap());
         let request = format!(
             "{method} /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{extra}Content-Length: {}\r\n\r\n{body}",
             body.len(),
         );
         socket.write_all(request.as_bytes()).await.unwrap();
+        socket
+    }
+
+    /// Reads a response head that has `status`.
+    async fn expect(socket: &mut BufReader<TcpStream>, status: u16) -> String {
         let mut head = String::new();
         while !head.ends_with("\r\n\r\n") {
             assert_ne!(
@@ -120,7 +130,19 @@ mod served {
                 "no head: {head:?}"
             );
         }
-        assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
+        assert!(head.starts_with(&format!("HTTP/1.1 {status}")), "{head:?}");
+        head
+    }
+
+    /// Sends one request on a new connection and reads the head of its success.
+    async fn request(
+        address: SocketAddr,
+        method: &str,
+        extra: &str,
+        body: &str,
+    ) -> (BufReader<TcpStream>, String) {
+        let mut socket = send(address, method, extra, body).await;
+        let head = expect(&mut socket, 200).await;
         (socket, head)
     }
 
@@ -142,6 +164,191 @@ mod served {
             self.0 = None;
             Poll::Ready(Some(answer.map(|text| Frame::data(Bytes::from(text)))))
         }
+    }
+
+    /// A GET the handler is holding: the test decides its status and, for a
+    /// stream, when it ends.
+    struct Get {
+        status: oneshot::Sender<StatusCode>,
+        end: oneshot::Sender<&'static str>,
+    }
+
+    /// One session of a server that keeps at most one, behind the real layer
+    /// and listener. POSTs are answered at once; each GET waits for the test.
+    struct Held {
+        manager: Arc<LocalSessionManager>,
+        sessions: Arc<Sessions>,
+        address: SocketAddr,
+        arrived: mpsc::UnboundedReceiver<Get>,
+        id: SessionId,
+        _worker: SessionTransport,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    impl Held {
+        async fn start() -> Self {
+            let manager = session_manager();
+            let sessions = Sessions::new(Arc::clone(&manager), NonZeroUsize::MIN);
+            let (arrive, arrived) = mpsc::unbounded_channel::<Get>();
+            let handler = move |request: Request| {
+                let arrive = arrive.clone();
+                async move {
+                    if request.method() == Method::POST {
+                        return StatusCode::OK.into_response();
+                    }
+                    let (status, decided) = oneshot::channel();
+                    let (end, ended) = oneshot::channel();
+                    arrive
+                        .send(Get { status, end })
+                        .unwrap_or_else(|_| panic!("the test is waiting"));
+                    let status = decided.await.expect("the test decides");
+                    if !status.is_success() {
+                        return status.into_response();
+                    }
+                    Response::new(Body::new(Later(Some(ended))))
+                }
+            };
+            let router = Router::new()
+                .fallback(handler)
+                .layer(from_fn_with_state(Arc::clone(&sessions), hold_sessions))
+                .into_make_service_with_connect_info::<ClientConnection>();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(ClientListener::new(listener), router)
+                    .await
+                    .expect("http server should run");
+            });
+            let (id, worker) = manager.create_session().await.unwrap();
+            Self {
+                manager,
+                sessions,
+                address,
+                arrived,
+                id,
+                _worker: worker,
+                server,
+            }
+        }
+
+        /// Sends a request for the session on a connection of its own.
+        async fn send(&self, method: &str) -> BufReader<TcpStream> {
+            let session = format!("Mcp-Session-Id: {}\r\n", self.id);
+            send(self.address, method, &session, "").await
+        }
+
+        /// A request whose answer's status is `status`, on a connection that
+        /// stays open.
+        async fn post(&self, status: u16) -> BufReader<TcpStream> {
+            let mut socket = self.send("POST").await;
+            expect(&mut socket, status).await;
+            socket
+        }
+
+        /// Opens a listening stream, and returns it and what ends it.
+        async fn listen(&mut self) -> (BufReader<TcpStream>, oneshot::Sender<&'static str>) {
+            let mut socket = self.send("GET").await;
+            let get = self.arrived.recv().await.unwrap();
+            get.status.send(StatusCode::OK).unwrap();
+            expect(&mut socket, 200).await;
+            (socket, get.end)
+        }
+
+        /// Whether a new client can be given room.
+        async fn admits_another(&self) -> bool {
+            let (next, _worker) = self.manager.create_session().await.unwrap();
+            self.sessions.join(&ClientConnection::default(), &next);
+            self.sessions.admit(&next).await
+        }
+    }
+
+    /// Closes this end and reads to the server's end of stream.
+    async fn leave(mut socket: BufReader<TcpStream>) {
+        socket.get_mut().shutdown().await.unwrap();
+        // A reset ends the stream as well as an orderly close does.
+        let _ = socket.read_to_end(&mut Vec::new()).await;
+    }
+
+    /// Reads a chunked body to its last chunk.
+    async fn read_to_last_chunk(socket: &mut BufReader<TcpStream>) {
+        let mut line = String::new();
+        while line != "0\r\n" {
+            line.clear();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0, "it broke");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_stream_cut_after_the_new_one_was_recorded_leaves_no_cut() {
+        let mut held = Held::start().await;
+        let (old, _old_end) = held.listen().await;
+        let (mut new, end) = held.listen().await;
+        leave(old).await;
+
+        end.send("done").unwrap();
+        read_to_last_chunk(&mut new).await;
+        leave(new).await;
+
+        held.post(200).await;
+    }
+
+    #[tokio::test]
+    async fn an_old_stream_cut_while_the_new_one_is_being_recorded_leaves_no_cut() {
+        let mut held = Held::start().await;
+        let (old, _old_end) = held.listen().await;
+        let mut new = held.send("GET").await;
+        let get = held.arrived.recv().await.unwrap();
+        leave(old).await;
+        assert!(
+            !held.admits_another().await,
+            "a session that is reconnecting was ended"
+        );
+
+        get.status.send(StatusCode::OK).unwrap();
+        expect(&mut new, 200).await;
+        get.end.send("done").unwrap();
+        read_to_last_chunk(&mut new).await;
+        leave(new).await;
+
+        held.post(200).await;
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_whose_client_goes_before_it_is_recorded_is_a_cut() {
+        let mut held = Held::start().await;
+        // Stands for a proxy's pooled connection, which stays open.
+        let _proxy = held.post(200).await;
+        let (stream, _end) = held.listen().await;
+        leave(stream).await;
+        let reconnect = held.send("GET").await;
+        let mut get = held.arrived.recv().await.unwrap();
+        leave(reconnect).await;
+        // The server has given the request up.
+        get.status.closed().await;
+
+        assert!(held.admits_another().await, "the cut session made no room");
+        assert!(!held.manager.has_session(&held.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_that_is_refused_is_a_cut() {
+        let mut held = Held::start().await;
+        let _proxy = held.post(200).await;
+        let (stream, _end) = held.listen().await;
+        leave(stream).await;
+        let mut reconnect = held.send("GET").await;
+        let get = held.arrived.recv().await.unwrap();
+        get.status.send(StatusCode::INTERNAL_SERVER_ERROR).unwrap();
+        expect(&mut reconnect, 500).await;
+
+        assert!(held.admits_another().await, "the cut session made no room");
+        assert!(!held.manager.has_session(&held.id).await.unwrap());
     }
 
     /// The handler has returned and the body of its answer is still open, then
