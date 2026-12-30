@@ -54,3 +54,33 @@ async fn direct_fetch_rejects_resolved_loopback_before_connecting() -> Result<()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn direct_fetch_refuses_every_address_that_is_not_public() -> Result<(), Box<dyn Error>> {
+    for host in [
+        "0.0.0.1",
+        "255.255.255.255",
+        "[::1]",
+        "[::127.0.0.1]",
+        "[::ffff:127.0.0.1]",
+        "[64:ff9b::7f00:1]",
+        "[2002:7f00:1::1]",
+        "[fd00::1]",
+    ] {
+        let error = defuddle_rs::Defuddle::fetch_and_parse(
+            &format!("http://{host}/private"),
+            defuddle_rs::FetchLimits {
+                max_body_bytes: std::num::NonZeroUsize::new(4_194_304).unwrap(),
+                max_redirects: std::num::NonZeroUsize::new(5).unwrap(),
+            },
+        )
+        .await
+        .expect_err("an address that is not public is refused")
+        .to_string();
+        assert!(
+            error.contains("is not allowed for direct fetch"),
+            "{host}: {error}"
+        );
+    }
+    Ok(())
+}

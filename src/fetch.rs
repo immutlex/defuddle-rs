@@ -2,7 +2,7 @@
 
 use std::io::Write;
 #[cfg(feature = "direct-fetch")]
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
@@ -11,6 +11,8 @@ use flate2::write::MultiGzDecoder;
 use http_body_util::BodyExt;
 use hyper::StatusCode;
 use hyper::header::{CONTENT_ENCODING, HeaderMap, LOCATION};
+#[cfg(feature = "direct-fetch")]
+use url::Host;
 use url::Url;
 
 use crate::DefuddleError;
@@ -76,12 +78,29 @@ pub(crate) async fn get_with_broker(
             )));
         }
 
-        // A body that is not UTF-8 is the one case that is copied.
-        return Ok(String::from_utf8(response.body)
-            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()));
+        return text(response.body, max_body_bytes);
     }
 
     unreachable!("redirect loop returns or errors")
+}
+
+/// The body as text. One that is not UTF-8 is the only one that is copied, and
+/// each fault in it takes more room as a replacement character than as a byte.
+fn text(body: Vec<u8>, max_body_bytes: usize) -> Result<String, DefuddleError> {
+    String::from_utf8(body).or_else(|error| {
+        let body = error.into_bytes();
+        let length: usize = body
+            .utf8_chunks()
+            .map(|chunk| {
+                let fault = usize::from(!chunk.invalid().is_empty());
+                chunk.valid().len() + fault * char::REPLACEMENT_CHARACTER.len_utf8()
+            })
+            .sum();
+        if length > max_body_bytes {
+            return Err(over_limit("response text", max_body_bytes));
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
+    })
 }
 
 fn parse_fetch_url(url: &str) -> Result<Url, DefuddleError> {
@@ -258,7 +277,7 @@ impl Write for Bounded {
         if needed > self.bytes.capacity() {
             let capacity = self.bytes.capacity().saturating_mul(2);
             self.bytes
-                .reserve_exact(capacity.clamp(needed, self.max) - held);
+                .try_reserve_exact(capacity.clamp(needed, self.max) - held)?;
         }
         self.bytes.extend_from_slice(chunk);
         Ok(chunk.len())
@@ -285,6 +304,14 @@ fn over_limit(what: &str, max_body_bytes: usize) -> DefuddleError {
     DefuddleError::Fetch(format!(
         "{what} body limit of {max_body_bytes} bytes (--max-body-bytes) exceeded"
     ))
+}
+
+fn held_error(held: &Bounded, error: std::io::Error) -> DefuddleError {
+    if held.over {
+        over_limit("response", held.max)
+    } else {
+        DefuddleError::Fetch(format!("hold response body: {error}"))
+    }
 }
 
 fn gzip_error(decoded: &Bounded, error: std::io::Error) -> DefuddleError {
@@ -323,7 +350,7 @@ impl Body {
         match &mut self.sink {
             Sink::Identity(held) => held
                 .write_all(chunk)
-                .map_err(|_| over_limit("response", max)),
+                .map_err(|error| held_error(held, error)),
             Sink::Gzip(decoder) => decoder
                 .write_all(chunk)
                 .map_err(|error| gzip_error(decoder.get_ref(), error)),
@@ -405,11 +432,16 @@ async fn fetch_direct(url: &Url, max_body_bytes: usize) -> Result<FetchResponse,
     let port = url
         .port_or_known_default()
         .ok_or_else(|| DefuddleError::InvalidUrl(format!("URL {} has no known port", url)))?;
-    let addresses = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|error| {
-            DefuddleError::Fetch(format!("resolve {host} for direct fetch: {error}"))
-        })?;
+    let addresses: Vec<SocketAddr> = match url.host() {
+        Some(Host::Ipv4(ip)) => vec![(ip, port).into()],
+        Some(Host::Ipv6(ip)) => vec![(ip, port).into()],
+        Some(Host::Domain(_)) | None => tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|error| {
+                DefuddleError::Fetch(format!("resolve {host} for direct fetch: {error}"))
+            })?
+            .collect(),
+    };
     let mut selected = None;
     let mut rejected = None;
     for address in addresses {
@@ -474,46 +506,45 @@ async fn fetch_direct(url: &Url, max_body_bytes: usize) -> Result<FetchResponse,
 
 #[cfg(feature = "direct-fetch")]
 fn validate_resolved_address(address: IpAddr) -> Result<(), DefuddleError> {
-    let disallowed = match address {
-        IpAddr::V4(ip) => {
-            let octets = ip.octets();
-            ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000)
-        }
-        IpAddr::V6(ip) => {
-            if let Some(mapped) = ip.to_ipv4_mapped() {
-                validate_resolved_address(IpAddr::V4(mapped)).is_err()
-            } else {
-                ip.is_loopback()
-                    || ip.is_unique_local()
-                    || ip.is_unicast_link_local()
-                    || ip.is_unspecified()
-                    || ip.is_multicast()
-            }
-        }
-    };
-    if disallowed {
-        let kind = if address.is_loopback() {
-            "loopback"
-        } else if matches!(
-            address,
-            IpAddr::V4(ip)
-                if ip.is_link_local()
-                    || (ip.octets()[0] == 100
-                        && (ip.octets()[1] & 0b1100_0000) == 0b0100_0000)
-        ) {
-            "link-local/CGNAT"
-        } else {
-            "local/private"
-        };
-        Err(DefuddleError::Fetch(format!(
+    match refused_kind(address) {
+        None => Ok(()),
+        Some(kind) => Err(DefuddleError::Fetch(format!(
             "resolved {kind} address {address} is not allowed for direct fetch"
-        )))
-    } else {
-        Ok(())
+        ))),
+    }
+}
+
+/// What makes `address` one that is not on the public Internet, if anything
+/// does: the special-purpose blocks of the IANA registries.
+#[cfg(feature = "direct-fetch")]
+fn refused_kind(address: IpAddr) -> Option<&'static str> {
+    if address.is_loopback() {
+        return Some("loopback");
+    }
+    match address {
+        IpAddr::V4(ip) => match ip.octets() {
+            [169, 254, ..] | [100, 64..=127, ..] => Some("link-local/CGNAT"),
+            [0 | 10 | 224..=255, ..]
+            | [172, 16..=31, ..]
+            | [192, 168, ..]
+            | [192, 0, 0 | 2, _]
+            | [198, 18 | 19, ..]
+            | [198, 51, 100, _]
+            | [203, 0, 113, _] => Some("local/private"),
+            _ => None,
+        },
+        IpAddr::V6(ip) => match ip.segments() {
+            // IPv4 addresses in IPv6 form, as they are and behind NAT64.
+            [0, 0, 0, 0, 0, 0xffff, high, low] | [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
+                let [a, b] = high.to_be_bytes();
+                let [c, d] = low.to_be_bytes();
+                refused_kind(Ipv4Addr::new(a, b, c, d).into())
+            }
+            [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002, ..] | [0x3fff, 0..=0xfff, ..] => {
+                Some("local/private")
+            }
+            [0x2000..=0x3fff, ..] => None,
+            _ => Some("local/private"),
+        },
     }
 }

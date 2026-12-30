@@ -150,6 +150,57 @@ async fn a_long_body_that_was_not_encoded_is_not_called_encoded() -> Result<(), 
 }
 
 #[tokio::test]
+async fn a_body_that_grows_past_the_limit_is_refused() -> Result<(), Box<dyn Error>> {
+    // Each byte that is no UTF-8 is three as text.
+    let refused = fetch(1000, vec![answer("200 OK", "", &[0xff; 1000])])
+        .await?
+        .expect_err("text over the limit is refused")
+        .to_string();
+    assert!(refused.contains("text body limit of 1000"), "{refused}");
+    fetch(3000, vec![answer("200 OK", "", &[0xff; 1000])]).await??;
+
+    let bomb = gzip(&"x".repeat(1_000_000))?;
+    assert!(bomb.len() < 4096, "{} encoded bytes", bomb.len());
+    let refused = fetch(
+        4096,
+        vec![answer("200 OK", "Content-Encoding: gzip\r\n", &bomb)],
+    )
+    .await?
+    .expect_err("a body over the limit once decoded is refused")
+    .to_string();
+    assert!(refused.contains("response body limit of 4096"), "{refused}");
+
+    let mut unsized_answer =
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n".to_vec();
+    unsized_answer.extend_from_slice(&[b'x'; 5000]);
+    let refused = fetch(4096, vec![unsized_answer])
+        .await?
+        .expect_err("a body of no stated length is counted")
+        .to_string();
+    assert!(refused.contains("response body limit of 4096"), "{refused}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_that_cannot_take_its_place_leaves_no_file() -> Result<(), Box<dyn Error>> {
+    let workspace = tempfile::tempdir()?;
+    let output = workspace.path().join("page.md");
+    std::fs::create_dir(&output)?;
+    call(
+        &["stdio"],
+        4096,
+        workspace.path(),
+        vec![answer("200 OK", "", PAGE.as_bytes())],
+        "fetch_and_save_markdown",
+        json!({"url": "http://example.com/start", "output_path": output}),
+    )
+    .await?
+    .expect_err("a folder is not replaced by a page");
+    assert_eq!(std::fs::read_dir(workspace.path())?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn every_content_encoding_header_is_read() -> Result<(), Box<dyn Error>> {
     let fetched = fetch(
         4096,

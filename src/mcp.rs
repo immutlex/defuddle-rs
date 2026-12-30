@@ -347,8 +347,7 @@ impl DefuddleMcpServer {
             ErrorData::internal_error(format!("serialize saved frontmatter: {error}"), None)
         })?;
         let frontmatter = format!("---\n{frontmatter}---\n\n");
-        let content = format!("{frontmatter}{}", parsed.content_markdown);
-        let bytes = content.len();
+        let bytes = frontmatter.len() + parsed.content_markdown.len();
         let max_body_bytes = self.limits.max_body_bytes.get();
         if bytes > max_body_bytes {
             return Err(ErrorData::invalid_params(
@@ -360,6 +359,7 @@ impl DefuddleMcpServer {
                 None,
             ));
         }
+        let content = frontmatter + &parsed.content_markdown;
         let root = workspace_root.to_owned();
         let output = PathBuf::from(output_path);
         let prepared = Arc::new(prepare_workspace_write(root, output, content).await?);
@@ -399,12 +399,13 @@ impl DefuddleMcpServer {
             let _ = remove_temp_file(&prepared).await;
             return Err(cancelled_request_error());
         }
-        commit_temp_file(&prepared).map_err(|error| {
-            ErrorData::invalid_params(
+        if let Err(error) = commit_temp_file(&prepared) {
+            remove_temp_file(&prepared).await;
+            return Err(ErrorData::invalid_params(
                 format!("refusing workspace output {output_path}: {error}"),
                 None,
-            )
-        })?;
+            ));
+        }
         Ok(format!("Saved {bytes} bytes to {output_path}"))
     }
 
