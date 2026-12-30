@@ -1,7 +1,8 @@
 //! When an MCP session ends. No clock ends one.
 //!
 //! It ends on the client's DELETE. A session whose listening stream is open or
-//! was cut also ends when the client's last connection closes.
+//! was cut also ends when the client's last connection closes, but not while a
+//! write's outcome is owed.
 //!
 //! When `max_sessions` are held and a new client comes, one session is ended:
 //! the one longest without a connection; if every one has a connection, the one
@@ -13,10 +14,12 @@
 //! answer is handed over, from the request or from a resume of its stream. An
 //! event stream delivers it only if it carried the call's JSON-RPC response or
 //! error and came to its end. A call refused with a 4xx ran nothing and owes
-//! nothing, a call the client cancels is owed no longer, and neither is one whose
-//! resume finds nothing, as its answer cannot be fetched any more. A client that
-//! only posts and never comes back for an answer keeps its session until the
-//! server restarts.
+//! nothing, and a call the client cancels is owed no longer. A resume that
+//! carries nothing releases nothing: the call may still be running. An answer
+//! rmcp has already sent on a stream the client lost cannot be fetched again, so
+//! its session is owed it until the client cancels the call or ends the session,
+//! or the server restarts. A client that only posts and never comes back for an
+//! answer keeps its session until the server restarts.
 //!
 //! A request refused before it reaches the service changes nothing here.
 //!
@@ -563,10 +566,11 @@ impl Sessions {
         self.forget(id);
     }
 
-    /// Ends the session if its listening client has gone.
+    /// Ends the session if its listening client has gone and no write's outcome
+    /// is owed to it.
     fn settle(self: &Arc<Self>, kept: &mut Kept, id: &SessionId) {
         match kept.sessions.get_mut(id) {
-            Some(session) if session.cut.is_some() && session.unattended() => session.ended = true,
+            Some(session) if session.cut.is_some() && session.idle() => session.ended = true,
             _ => return,
         }
         // Without a runtime the server is being torn down, sessions and all.
@@ -695,31 +699,19 @@ struct Owed {
     stream: Option<String>,
 }
 
-/// The lines of an event stream, however its bytes are cut into chunks.
+/// The lines of an event stream, however its bytes are cut into chunks and
+/// however long they are: the server wrote them.
+#[derive(Default)]
 struct Lines {
     /// The start of a line whose end has not come yet.
     carried: Vec<u8>,
-    /// That line is longer than a message may be: it is passed over.
-    over: bool,
-    limit: usize,
 }
 
 impl Lines {
-    fn new(limit: usize) -> Self {
-        Self {
-            carried: Vec::new(),
-            over: false,
-            limit,
-        }
-    }
-
     fn read(&mut self, mut bytes: &[u8], mut line: impl FnMut(&str)) {
         while let Some(end) = bytes.iter().position(|byte| *byte == b'\n') {
             let head = &bytes[..end];
             bytes = &bytes[end + 1..];
-            if std::mem::take(&mut self.over) {
-                continue;
-            }
             let whole = if self.carried.is_empty() {
                 head
             } else {
@@ -729,12 +721,7 @@ impl Lines {
             line(String::from_utf8_lossy(whole).trim_end_matches('\r'));
             self.carried.clear();
         }
-        if !self.over && bytes.len() <= self.limit.saturating_sub(self.carried.len()) {
-            self.carried.extend_from_slice(bytes);
-        } else {
-            self.over = true;
-            self.carried.clear();
-        }
+        self.carried.extend_from_slice(bytes);
     }
 }
 
@@ -763,8 +750,6 @@ struct Outcome {
     lines: Lines,
     /// The body is an event stream.
     events: bool,
-    /// The body has had bytes.
-    read: bool,
     /// The body has had the call's response.
     answered: bool,
 }
@@ -775,9 +760,8 @@ impl Outcome {
             sessions: Arc::clone(sessions),
             id: id.clone(),
             answer,
-            lines: Lines::new(sessions.max_request_bytes),
+            lines: Lines::default(),
             events: false,
-            read: false,
             answered: false,
         }
     }
@@ -785,7 +769,6 @@ impl Outcome {
     /// Records which stream carries a write's answer, and whether this body has
     /// carried the answer itself.
     fn take(&mut self, frame: &[u8]) {
-        self.read |= !frame.is_empty();
         let Self {
             sessions,
             id,
@@ -817,10 +800,9 @@ impl Outcome {
     }
 
     /// The body came to its end. An event stream delivers only the response it
-    /// carried; a resume that carried nothing shows that the answer is gone.
+    /// carried.
     fn ended(&self) {
-        let gone = matches!(self.answer, Answer::Resume(_)) && !self.read;
-        if !self.events || self.answered || gone {
+        if !self.events || self.answered {
             self.release();
         }
     }

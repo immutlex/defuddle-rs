@@ -11,7 +11,7 @@ use axum::body::{Body, Bytes, HttpBody};
 use axum::middleware::{from_fn_with_state, map_response};
 use axum::response::Response;
 use hyper::body::Frame;
-use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult};
+use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock};
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer};
@@ -44,7 +44,9 @@ impl rmcp::ServerHandler for Waiting {
         let (go, told) = oneshot::channel();
         self.0.send(go).expect("the test is waiting");
         let _ = told.await;
-        Ok(CallToolResult::success(Vec::new()).into())
+        // Longer than any request may be here.
+        let text = "x".repeat(2 * LIMIT);
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
     }
 }
 
@@ -279,10 +281,9 @@ async fn a_cancelled_call_is_owed_no_more() {
     assert_eq!(served.owed(), 0);
 }
 
-/// Another stream's empty resume says nothing; the answer's own shows that it
-/// cannot be fetched.
+/// A resume that carries nothing has delivered nothing: the call still runs.
 #[tokio::test]
-async fn only_the_answers_own_empty_resume_lets_it_go() {
+async fn an_empty_resume_releases_nothing() {
     let mut served = Served::start(false).await;
     let (_kept, session) = served.session().await;
     let (_call, event, _go) = served.call(&session).await;
@@ -293,7 +294,7 @@ async fn only_the_answers_own_empty_resume_lets_it_go() {
     // An index rmcp never reached: it finds nothing to send.
     let never = format!("99/{stream}");
     served.resume(&session, &never).await.end().await;
-    assert_eq!(served.owed(), 0);
+    assert_eq!(served.owed(), 1);
 }
 
 #[tokio::test]

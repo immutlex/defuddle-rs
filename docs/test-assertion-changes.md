@@ -85,3 +85,9 @@ WHY: a limit has no hidden default, and nothing is cut or skipped without saying
   `a_zero_flag_is_refused_by_name`. OLD: a server without the three limit flags refused to start and named them.
   NEW: it takes them from `defuddle-limits.toml`; `tests/limits_file_test.rs` covers a missing or unusable file.
   A zero flag is still refused. WHY: the file is the config that sets the numbers; flags override it.
+
+## A resume that carries nothing
+
+- `src/mcp/connection/delivery_tests.rs`, `only_the_answers_own_empty_resume_lets_it_go`, now
+  `an_empty_resume_releases_nothing`. OLD: the answer's own empty resume left nothing owed. NEW: the write is
+  still owed. WHY: the call was still running. An answer is owed until a stream has carried it, or a cancel.

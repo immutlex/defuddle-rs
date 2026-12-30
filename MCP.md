@@ -109,7 +109,12 @@ No duration ends a session or a request. A session ends:
 - on the client's `DELETE`;
 - when its event stream (`GET`) ends together with its last connection. A client
   whose stream has ended and that goes on posting, like one that only posts,
-  keeps its session between connections. A stream resumed with `Last-Event-ID`
+  keeps its session between connections. A session is not ended this way while
+  it is owed a write's outcome: until an event stream has carried the call's
+  response or error and come to its end, or the client has cancelled the call. An
+  answer the server has already sent on a stream the client lost cannot be
+  fetched again, so that session is kept until a cancel, a `DELETE` or a
+  restart. A stream resumed with `Last-Event-ID`
   is the event stream again when the ID names no request; the resumed answer of
   one `POST` is not. Until a listening `GET`'s stream is recorded the session
   counts as running, and recording it forgets an earlier cut. A `GET` whose

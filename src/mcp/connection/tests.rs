@@ -484,6 +484,25 @@ mod served {
         assert!(held.manager.has_session(&held.id).await.unwrap());
     }
 
+    /// Without the owed outcome the session goes with its client's last
+    /// connection.
+    #[tokio::test]
+    async fn a_listening_client_owed_a_write_keeps_its_session() {
+        let mut held = Held::start().await;
+        let (stream, _end) = held.listen().await;
+        let (client, mut call) = held.save().await;
+        leave(stream).await;
+        leave(client).await;
+        // The server has given the request up.
+        call.status.closed().await;
+
+        assert!(
+            !held.admits_another().await,
+            "a session owed a write was ended"
+        );
+        assert!(held.manager.has_session(&held.id).await.unwrap());
+    }
+
     /// Without the release on a 4xx the write stays owed and there is no room.
     #[tokio::test]
     async fn a_refused_write_owes_nothing() {
