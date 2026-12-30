@@ -13,8 +13,10 @@
 //! to end, the new client is refused. The order of events decides, not a time.
 //!
 //! A listening GET counts from the moment it is accepted. Until its stream is
-//! recorded the session is running; recording it forgets an earlier cut; a GET
-//! that is dropped or answered with an error before that is a cut. An old
+//! recorded the session is running, and recording it forgets an earlier cut. A
+//! GET that is dropped or answered with an error before that is a cut only if the
+//! session had a stream: one open, or cut with nothing sent since. A client that
+//! never listened keeps its session whatever its GET is answered. An old
 //! stream's cut says nothing while another stream of the session is open.
 //!
 //! A connection's end is recorded before its socket closes, so whatever the
@@ -381,7 +383,7 @@ impl Sessions {
         connection: &ClientConnection,
         id: &SessionId,
         runs: bool,
-    ) -> Result<Option<Running>, StatusCode> {
+    ) -> Result<Option<(Running, bool)>, StatusCode> {
         let _gate = self.gate.lock().await;
         let exists = self.exists(id).await;
         let mut held = connection.held();
@@ -404,12 +406,17 @@ impl Sessions {
             held.ids.insert(id.clone());
             session.connections.insert(connection.key());
         }
+        // Read before the cut is forgotten.
+        let had_stream = session.listening > 0 || session.cut.is_some();
         // The client goes on, whatever became of its stream.
         session.cut = None;
         session.running += usize::from(runs);
-        Ok(runs.then(|| Running {
-            sessions: Arc::clone(self),
-            id: id.clone(),
+        Ok(runs.then(|| {
+            let running = Running {
+                sessions: Arc::clone(self),
+                id: id.clone(),
+            };
+            (running, had_stream)
         }))
     }
 
@@ -423,8 +430,8 @@ impl Sessions {
         mut opening: Opening,
     ) -> Response {
         let mut held = connection.held();
-        // A connection that has ended cannot carry the stream: `opening` marks
-        // the cut.
+        // A connection that has ended cannot carry the stream: `opening` is left
+        // to drop.
         if held.closed {
             return response;
         }
@@ -546,14 +553,18 @@ impl Sessions {
 
 /// A listening GET from the moment it is accepted until its stream is recorded,
 /// running until then. Dropped before that (the client gone, the stream reset,
-/// an error answered) it is a cut.
-struct Opening(Option<Running>);
+/// an error answered) it is a cut, if the session had a stream before, which the
+/// flag beside the request says.
+struct Opening(Option<(Running, bool)>);
 
 impl Drop for Opening {
     fn drop(&mut self) {
-        let Some(running) = self.0.take() else {
+        let Some((running, had_stream)) = self.0.take() else {
             return;
         };
+        if !had_stream {
+            return;
+        }
         let mut kept = running.sessions.kept();
         let moment = kept.next();
         if let Some(session) = kept.sessions.get_mut(&running.id)
@@ -694,7 +705,7 @@ async fn named(
     let (running, opening) = if listens {
         (None, Some(Opening(accepted)))
     } else {
-        (accepted.map(Arc::new), None)
+        (accepted.map(|(running, _)| Arc::new(running)), None)
     };
     if let Some(running) = &running
         && method == Method::POST

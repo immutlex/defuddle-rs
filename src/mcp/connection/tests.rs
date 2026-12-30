@@ -351,6 +351,34 @@ mod served {
         assert!(!held.manager.has_session(&held.id).await.unwrap());
     }
 
+    #[tokio::test]
+    async fn a_client_that_never_listened_keeps_its_session_after_a_refused_get() {
+        let mut held = Held::start().await;
+        leave(held.post(200).await).await;
+        // The GET has a connection of its own.
+        let mut refused = held.send("GET").await;
+        let get = held.arrived.recv().await.unwrap();
+        get.status.send(StatusCode::NOT_ACCEPTABLE).unwrap();
+        expect(&mut refused, 406).await;
+        leave(refused).await;
+
+        held.post(200).await;
+    }
+
+    #[tokio::test]
+    async fn a_client_that_never_listened_makes_no_room_after_a_refused_get() {
+        let mut held = Held::start().await;
+        // Stands for a proxy's pooled connection, which stays open.
+        let _proxy = held.post(200).await;
+        let mut refused = held.send("GET").await;
+        let get = held.arrived.recv().await.unwrap();
+        get.status.send(StatusCode::NOT_ACCEPTABLE).unwrap();
+        expect(&mut refused, 406).await;
+
+        assert!(!held.admits_another().await, "a client that never listened");
+        held.post(200).await;
+    }
+
     /// The handler has returned and the body of its answer is still open, then
     /// the client's stream is cut. A proxy holds the connection open.
     #[tokio::test]

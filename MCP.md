@@ -97,9 +97,11 @@ No duration ends a session or a request. A session ends:
   keeps its session between connections. A stream resumed with `Last-Event-ID`
   is the event stream again when the ID names no request; the resumed answer of
   one `POST` is not. Until a listening `GET`'s stream is recorded the session
-  counts as running; recording it forgets an earlier cut, and a `GET` whose
-  client goes or that is answered with an error before then is a cut. An old
-  stream's end marks no cut while another stream of the session is open;
+  counts as running, and recording it forgets an earlier cut. A `GET` whose
+  client goes or that is answered with an error before then is a cut only if the
+  client's stream was open, or cut with nothing sent since. A client that never
+  listened keeps its session whatever its `GET` is answered. An old stream's end
+  marks no cut while another stream of the session is open;
 - to make room. `--max-sessions` is how many are kept; it has no default, and
   without `--stateless` the server does not start without it.
 
