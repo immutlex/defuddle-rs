@@ -7,6 +7,8 @@ on:
       - Cargo.lock
       - README.md
       - MCP.md
+      - build.rs
+      - defuddle-limits.toml
       - src/**
       - .cargo/**
       - tools/compiler-lints/**
@@ -22,6 +24,8 @@ on:
       - Cargo.lock
       - README.md
       - MCP.md
+      - build.rs
+      - defuddle-limits.toml
       - src/**
       - .cargo/**
       - tools/compiler-lints/**
@@ -113,6 +117,7 @@ jobs:
           cp "${{ matrix.binary_path }}" package/
           cp README.md package/
           cp MCP.md package/
+          cp defuddle-limits.toml package/
           tar -czf "${{ matrix.archive_name }}" -C package .
 
       - name: Package release archive (Windows)
@@ -123,7 +128,17 @@ jobs:
           Copy-Item "${{ matrix.binary_path }}" package/
           Copy-Item README.md package/
           Copy-Item MCP.md package/
+          Copy-Item defuddle-limits.toml package/
           Compress-Archive -Path package/* -DestinationPath "${{ matrix.archive_name }}" -Force
+
+      - name: Refuse a package without its limits file
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            unzip -l "${{ matrix.archive_name }}" | grep -E ' defuddle-limits\.toml$'
+          else
+            tar -tzf "${{ matrix.archive_name }}" | grep -x './defuddle-limits.toml'
+          fi
 
       - name: Upload packaged artifact
         uses: actions/upload-artifact@v4

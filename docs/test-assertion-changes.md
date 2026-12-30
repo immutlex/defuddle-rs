@@ -72,3 +72,10 @@ WHY: a limit has no hidden default, and nothing is cut or skipped without saying
 - `tests/mcp_search_saved_test.rs`, `every_limit_is_required_and_zero_is_refused_by_name`. OLD: two
   flags are named when missing. NEW: three, and `--max-message-bytes 0` is refused. WHY: the
   transport's own input bound was none on stdio and a library default over HTTP.
+
+## Limits come from the file beside the program
+
+- `tests/mcp_search_saved_test.rs`, `every_limit_is_required_and_zero_is_refused_by_name`, now
+  `a_zero_flag_is_refused_by_name`. OLD: a server without the three limit flags refused to start and named them.
+  NEW: it takes them from `defuddle-limits.toml`; `tests/limits_file_test.rs` covers a missing or unusable file.
+  A zero flag is still refused. WHY: the file is the config that sets the numbers; flags override it.

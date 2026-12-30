@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 const DEFAULT_BIND: &str = "127.0.0.1:8080";
 const DEFAULT_PATH: &str = "/mcp";
+const LIMITS_FILE: &str = "defuddle-limits.toml";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -36,7 +37,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 async fn run_stdio(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let options = CommonOptions::parse(args)?;
-    let (limits, max_message_bytes) = options.limits.required()?;
+    let Limits {
+        fetch: limits,
+        max_message_bytes,
+        ..
+    } = options.limits.chosen()?;
     let server = match options.workspace_root {
         Some(root) => DefuddleMcpServer::with_workspace_root(Some(root), limits),
         None => DefuddleMcpServer::new(limits),
@@ -102,7 +107,11 @@ impl AsyncRead for BoundedLines {
 async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let options = HttpOptions::parse(args)?;
     let path = normalize_path(&options.path);
-    let (limits, max_message_bytes) = options.limits.required()?;
+    let Limits {
+        fetch: limits,
+        max_message_bytes,
+        report,
+    } = options.limits.chosen()?;
 
     let config = StreamableHttpServerConfig::default()
         .with_json_response(options.json_response)
@@ -143,7 +152,7 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
     let listener = tokio::net::TcpListener::bind(bind).await?;
 
     eprintln!(
-        "defuddle-mcp serving streamable HTTP on http://{}{path}",
+        "defuddle-mcp serving streamable HTTP on http://{}{path}{report}",
         listener.local_addr()?
     );
 
@@ -207,7 +216,7 @@ struct HttpOptions {
     limits: LimitFlags,
 }
 
-/// The limits every mode needs, as far as the command line has given them.
+/// The limits the command line has given; the limits file has the others.
 #[derive(Debug, Clone, Default)]
 struct LimitFlags {
     max_body_bytes: Option<NonZeroUsize>,
@@ -236,24 +245,60 @@ impl LimitFlags {
         Ok(true)
     }
 
-    fn required(&self) -> Result<(FetchLimits, NonZeroUsize), Box<dyn Error>> {
-        match (
-            self.max_body_bytes,
-            self.max_redirects,
+    /// The operator's value of each limit, or else the file's. The file must be
+    /// usable even when flags give every value.
+    fn chosen(&self) -> Result<Limits, Box<dyn Error>> {
+        let file = LimitsFile::load()?;
+        let pick = |name: &str, operator: Option<NonZeroUsize>, file: NonZeroUsize| {
+            let (value, source) = operator.map_or((file, "file"), |value| (value, "operator"));
+            (value, format!(" {name}={value}({source})"))
+        };
+        let (max_body_bytes, body) =
+            pick("max_body_bytes", self.max_body_bytes, file.max_body_bytes);
+        let (max_redirects, redirects) =
+            pick("max_redirects", self.max_redirects, file.max_redirects);
+        let (max_message_bytes, message) = pick(
+            "max_message_bytes",
             self.max_message_bytes,
-        ) {
-            (Some(max_body_bytes), Some(max_redirects), Some(max_message_bytes)) => Ok((
-                FetchLimits {
-                    max_body_bytes,
-                    max_redirects,
-                },
-                max_message_bytes,
-            )),
-            _ => Err(
-                "--max-body-bytes N, --max-redirects N and --max-message-bytes N are required"
-                    .into(),
-            ),
-        }
+            file.max_message_bytes,
+        );
+        Ok(Limits {
+            fetch: FetchLimits {
+                max_body_bytes,
+                max_redirects,
+            },
+            max_message_bytes,
+            report: body + &redirects + &message,
+        })
+    }
+}
+
+/// The limits one run uses, and what the listening line says about them.
+struct Limits {
+    fetch: FetchLimits,
+    max_message_bytes: NonZeroUsize,
+    report: String,
+}
+
+/// The limits file shipped in the folder of the program. No number in it is
+/// compiled in.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsFile {
+    max_body_bytes: NonZeroUsize,
+    max_redirects: NonZeroUsize,
+    max_message_bytes: NonZeroUsize,
+}
+
+impl LimitsFile {
+    /// Reads the file beside the running program, links resolved.
+    fn load() -> Result<Self, Box<dyn Error>> {
+        let path = std::env::current_exe()?
+            .canonicalize()?
+            .with_file_name(LIMITS_FILE);
+        let refused = |reason: String| format!("limits file {}: {reason}", path.display());
+        let text = std::fs::read_to_string(&path).map_err(|error| refused(error.to_string()))?;
+        Ok(toml::from_str(&text).map_err(|error| refused(error.to_string()))?)
     }
 }
 
@@ -372,9 +417,9 @@ fn normalize_path(path: &str) -> String {
 fn print_help() {
     eprintln!(
         "defuddle-mcp\n\n\
-Usage:\n  defuddle-mcp [stdio] --max-body-bytes N --max-redirects N --max-message-bytes N\n  defuddle-mcp http --max-body-bytes N --max-redirects N --max-message-bytes N [--bind ADDR | --listen-stdin] [--path PATH] (--max-sessions N | --stateless [--json-response])\n\n\
+Usage:\n  defuddle-mcp [stdio] [limits]\n  defuddle-mcp http [limits] [--bind ADDR | --listen-stdin] [--path PATH] (--max-sessions N | --stateless [--json-response])\n\n\
 Modes:\n  stdio   Run the MCP server over stdio (default)\n  http    Run the MCP server over streamable HTTP\n\n\
-Options:\n  --workspace-root DIR  Confine fetch_and_save_markdown and search_saved below this directory\n  --max-body-bytes N    Bytes of one fetched body or saved file held in memory; required, no default\n  --max-redirects N     Redirects one fetch follows; required, no default\n  --max-message-bytes N Bytes of one incoming MCP message held in memory; required, no default\n\n\
+Options:\n  --workspace-root DIR  Confine fetch_and_save_markdown and search_saved below this directory\n\nLimits (each overrides {LIMITS_FILE} beside the program, which must be there):\n  --max-body-bytes N    Bytes of one fetched body or saved file held in memory\n  --max-redirects N     Redirects one fetch follows\n  --max-message-bytes N Bytes of one incoming MCP message held in memory\n\n\
 HTTP options:\n  --bind ADDR         Listen address (default: {DEFAULT_BIND})\n  --listen-stdin      Serve an inherited Unix listening socket on stdin\n  --path PATH         HTTP mount path (default: {DEFAULT_PATH})\n  --stateless         Disable sessionful HTTP mode\n  --json-response     Return application/json in stateless mode\n  --max-sessions N    Sessions kept at once; required in sessionful mode, no default\n"
     );
 }
