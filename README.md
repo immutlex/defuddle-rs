@@ -208,13 +208,13 @@ cargo build --release --bin defuddle-mcp
 Run over stdio:
 
 ```bash
-target/release/defuddle-mcp stdio
+target/release/defuddle-mcp stdio --max-body-bytes 4194304 --max-redirects 5
 ```
 
 Run over HTTP:
 
 ```bash
-target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp --max-sessions 128
+target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp --max-sessions 128 --max-body-bytes 4194304 --max-redirects 5
 ```
 
 Current tools:
@@ -284,12 +284,12 @@ The unpacked browser extension keeps its own parser and uses the browser's exten
 ### Rust
 
 - `Defuddle::parse(html, url)`
-- `Defuddle::fetch_and_parse(url)`
+- `Defuddle::fetch_and_parse(url, FetchLimits { max_body_bytes, max_redirects })`
 
 ### Python
 
 - `DefuddleParser.parse_html(html, url)`
-- `DefuddleParser.fetch_and_parse_url(url)`
+- `DefuddleParser.fetch_and_parse_url(url, max_body_bytes, max_redirects)`
 - `DefuddleParser.extract_metadata(html, url)`
 - `DefuddleParser.extract_markdown(html, url)`
 

@@ -48,7 +48,7 @@ def extract_demo_payload() -> dict[str, str | int]:
         sys.path.insert(0, {json.dumps(str(ROOT_DIR / "bindings" / "python"))})
         from defuddle import DefuddleParser
 
-        result = DefuddleParser().fetch_and_parse_url({json.dumps(DEMO_URL)})
+        result = DefuddleParser().fetch_and_parse_url({json.dumps(DEMO_URL)}, 4194304, 5)
         preview = "\\n".join(result.content_markdown.splitlines()[:6]).strip()
         print(json.dumps({{
             "title": result.title,

@@ -3,6 +3,8 @@ pub mod elements;
 pub mod extractors;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fetch;
+#[cfg(not(target_arch = "wasm32"))]
+pub use fetch::FetchLimits;
 pub mod markdown;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mcp;
@@ -123,8 +125,11 @@ impl Defuddle {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub async fn fetch_and_parse(url: &str) -> Result<DefuddleResult, DefuddleError> {
-        let html = fetch::get(url).await?;
+    pub async fn fetch_and_parse(
+        url: &str,
+        limits: FetchLimits,
+    ) -> Result<DefuddleResult, DefuddleError> {
+        let html = fetch::get(url, limits).await?;
         let mut parsed = Self::parse(&html, url)?;
         parsed.untrusted_external = true;
         Ok(parsed)
@@ -134,8 +139,9 @@ impl Defuddle {
     pub(crate) async fn fetch_and_parse_with_broker(
         url: &str,
         broker_socket: &std::path::Path,
+        limits: FetchLimits,
     ) -> Result<DefuddleResult, DefuddleError> {
-        let html = fetch::get_with_broker(url, Some(broker_socket)).await?;
+        let html = fetch::get_with_broker(url, Some(broker_socket), limits).await?;
         let mut parsed = Self::parse(&html, url)?;
         parsed.untrusted_external = true;
         Ok(parsed)

@@ -77,7 +77,14 @@ async fn cancelled_fetch_closes_the_broker_stream() -> Result<(), Box<dyn Error>
     });
 
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_defuddle-mcp"))
-        .args(["stdio", "--workspace-root"])
+        .args([
+            "stdio",
+            "--max-body-bytes",
+            "4194304",
+            "--max-redirects",
+            "5",
+            "--workspace-root",
+        ])
         .arg(&workspace)
         .env("KAGMUS_BROKER_SOCKET", &socket)
         .stdin(Stdio::piped())

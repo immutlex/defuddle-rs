@@ -21,6 +21,10 @@ async fn streamable_http_server_lists_defuddle_tools() -> Result<(), Box<dyn Err
         "/mcp",
         StreamableHttpServerConfig::default().with_json_response(true),
         None,
+        defuddle_rs::FetchLimits {
+            max_body_bytes: std::num::NonZeroUsize::new(4_194_304).unwrap(),
+            max_redirects: std::num::NonZeroUsize::new(5).unwrap(),
+        },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -59,7 +63,16 @@ async fn inherited_unix_listener_serves_mcp() {
     let fd: OwnedFd = listener.into();
     let mut socket = tokio::net::UnixStream::connect(&path).await.unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_defuddle-mcp"))
-        .args(["http", "--listen-stdin", "--stateless", "--json-response"])
+        .args([
+            "http",
+            "--listen-stdin",
+            "--max-body-bytes",
+            "4194304",
+            "--max-redirects",
+            "5",
+            "--stateless",
+            "--json-response",
+        ])
         .stdin(Stdio::from(fd))
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -113,7 +126,16 @@ async fn listen_stdin_rejects(fd: std::os::fd::OwnedFd, expected: &str) {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_defuddle-mcp"))
-        .args(["http", "--listen-stdin", "--stateless", "--json-response"])
+        .args([
+            "http",
+            "--listen-stdin",
+            "--max-body-bytes",
+            "4194304",
+            "--max-redirects",
+            "5",
+            "--stateless",
+            "--json-response",
+        ])
         .stdin(Stdio::from(fd))
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -272,7 +294,14 @@ fn sessionful_server(
     let fd: std::os::fd::OwnedFd = listener.into();
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_defuddle-mcp"));
     command
-        .args(["http", "--listen-stdin"])
+        .args([
+            "http",
+            "--listen-stdin",
+            "--max-body-bytes",
+            "4194304",
+            "--max-redirects",
+            "5",
+        ])
         .args(arguments)
         .stdin(std::process::Stdio::from(fd))
         .kill_on_drop(true);
@@ -434,7 +463,14 @@ async fn a_sessionful_server_without_a_session_limit_is_refused_by_name() {
 
     let (server_end, _client_end) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_defuddle-mcp"))
-        .args(["http", "--listen-stdin"])
+        .args([
+            "http",
+            "--listen-stdin",
+            "--max-body-bytes",
+            "4194304",
+            "--max-redirects",
+            "5",
+        ])
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(server_end)))
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -477,6 +513,10 @@ async fn an_embedded_server_keeps_to_its_session_limit() -> Result<(), Box<dyn E
         StreamableHttpServerConfig::default(),
         None,
         std::num::NonZeroUsize::MIN,
+        defuddle_rs::FetchLimits {
+            max_body_bytes: std::num::NonZeroUsize::new(4_194_304).unwrap(),
+            max_redirects: std::num::NonZeroUsize::new(5).unwrap(),
+        },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
@@ -624,6 +664,10 @@ async fn a_closing_stream_is_known_before_its_socket_closes() {
         StreamableHttpServerConfig::default(),
         None,
         std::num::NonZeroUsize::MIN,
+        defuddle_rs::FetchLimits {
+            max_body_bytes: std::num::NonZeroUsize::new(4_194_304).unwrap(),
+            max_redirects: std::num::NonZeroUsize::new(5).unwrap(),
+        },
     );
     let server = tokio::spawn(async move {
         axum::serve(defuddle_rs::mcp::ClientListener::new(listener), router)

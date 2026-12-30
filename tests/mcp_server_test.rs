@@ -58,7 +58,10 @@ async fn spawn_client_and_server()
     let (server_transport, client_transport) = tokio::io::duplex(16 * 1024);
 
     tokio::spawn(async move {
-        let server = defuddle_rs::mcp::DefuddleMcpServer::new();
+        let server = defuddle_rs::mcp::DefuddleMcpServer::new(defuddle_rs::FetchLimits {
+            max_body_bytes: std::num::NonZeroUsize::new(4_194_304).unwrap(),
+            max_redirects: std::num::NonZeroUsize::new(5).unwrap(),
+        });
         let running = server
             .serve(server_transport)
             .await
@@ -84,6 +87,10 @@ async fn spawn_client_and_server_with_broker(
         let server = defuddle_rs::mcp::DefuddleMcpServer::with_workspace_and_broker(
             None,
             Some(broker_socket),
+            defuddle_rs::FetchLimits {
+                max_body_bytes: std::num::NonZeroUsize::new(4_194_304).unwrap(),
+                max_redirects: std::num::NonZeroUsize::new(5).unwrap(),
+            },
         );
         let running = server
             .serve(server_transport)

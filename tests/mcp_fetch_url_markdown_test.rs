@@ -33,6 +33,10 @@ async fn spawn_client_and_server_with_workspace_root(
         let server = defuddle_rs::mcp::DefuddleMcpServer::with_workspace_and_broker(
             workspace_root,
             broker_socket,
+            defuddle_rs::FetchLimits {
+                max_body_bytes: std::num::NonZeroUsize::new(4_194_304).unwrap(),
+                max_redirects: std::num::NonZeroUsize::new(5).unwrap(),
+            },
         );
         let running = server
             .serve(server_transport)

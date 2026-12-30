@@ -26,7 +26,13 @@ async fn spawn_binary(
 ) -> Result<rmcp::service::RunningService<rmcp::RoleClient, Client>, Box<dyn Error>> {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_defuddle-mcp"));
     command
-        .arg("stdio")
+        .args([
+            "stdio",
+            "--max-body-bytes",
+            "4194304",
+            "--max-redirects",
+            "5",
+        ])
         .env_remove("KAGMUS_BROKER_SOCKET")
         .env_remove("DEFUDDLE_WORKSPACE_ROOT");
     if let Some(path) = broker_socket {

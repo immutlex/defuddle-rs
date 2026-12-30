@@ -33,10 +33,13 @@ async fn direct_fetch_rejects_resolved_loopback_before_connecting() -> Result<()
             .expect("write direct response");
     });
 
-    let error = defuddle_rs::Defuddle::fetch_and_parse(&format!(
-        "http://localhost:{}/private",
-        address.port()
-    ))
+    let error = defuddle_rs::Defuddle::fetch_and_parse(
+        &format!("http://localhost:{}/private", address.port()),
+        defuddle_rs::FetchLimits {
+            max_body_bytes: std::num::NonZeroUsize::new(4_194_304).unwrap(),
+            max_redirects: std::num::NonZeroUsize::new(5).unwrap(),
+        },
+    )
     .await
     .expect_err("direct fetch must reject loopback DNS resolution");
 

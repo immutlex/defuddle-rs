@@ -9,20 +9,24 @@ use tokio_util::sync::CancellationToken;
 
 use super::{cancelled_request_error, open_workspace_root};
 
-const MAX_FILE_BYTES: u64 = 1024 * 1024;
-const DEFAULT_LIMIT: usize = 10;
-const MAX_LIMIT: usize = 50;
-
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchSavedRequest {
     pub query: String,
-    #[schemars(range(min = 1, max = 50))]
-    pub limit: Option<usize>,
+    /// Matches to return, best first. It has no default.
+    #[schemars(range(min = 1))]
+    pub limit: usize,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SearchSavedResponse {
     pub results: Vec<SavedHit>,
+    /// Documents that match, whether or not `results` holds them.
+    pub total_matches: usize,
+    /// Says that `results` was cut and how to get the rest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    /// Markdown files longer than `--max-body-bytes`, which were not searched.
+    pub over_max_body_bytes: Vec<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -35,6 +39,20 @@ pub struct SavedHit {
 pub(super) struct Search {
     terms: Vec<String>,
     limit: usize,
+    max_file_bytes: usize,
+}
+
+enum Markdown {
+    Text(String),
+    TooLarge,
+    Unreadable,
+}
+
+fn relative_name(path: &Path) -> String {
+    path.iter()
+        .map(|part| part.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 struct DocumentMatch {
@@ -47,7 +65,10 @@ struct DocumentMatch {
 }
 
 impl Search {
-    pub(super) fn new(request: SearchSavedRequest) -> Result<Self, ErrorData> {
+    pub(super) fn new(
+        request: SearchSavedRequest,
+        max_file_bytes: usize,
+    ) -> Result<Self, ErrorData> {
         let mut terms: Vec<_> = words(&request.query)
             .map(|(_, word)| word.to_lowercase())
             .collect();
@@ -59,14 +80,14 @@ impl Search {
                 None,
             ));
         }
-        let limit = request.limit.unwrap_or(DEFAULT_LIMIT);
-        if !(1..=MAX_LIMIT).contains(&limit) {
-            return Err(ErrorData::invalid_params(
-                format!("limit must be between 1 and {MAX_LIMIT}"),
-                None,
-            ));
+        if request.limit == 0 {
+            return Err(ErrorData::invalid_params("limit must be at least 1", None));
         }
-        Ok(Self { terms, limit })
+        Ok(Self {
+            terms,
+            limit: request.limit,
+            max_file_bytes,
+        })
     }
 
     pub(super) fn run(
@@ -78,6 +99,7 @@ impl Search {
             open_workspace_root(root).map_err(|error| search_error(Path::new("."), error))?;
         let mut dirs = vec![PathBuf::from(".")];
         let mut matches = Vec::new();
+        let mut too_large = Vec::new();
         let mut doc_count = 0;
         let mut total_words = 0;
         let mut doc_freq = vec![0; self.terms.len()];
@@ -101,16 +123,20 @@ impl Search {
                     .map_err(|error| search_error(&path, error))?;
                 if kind.is_dir() {
                     dirs.push(path);
-                } else if kind.is_file()
-                    && path.extension().is_some_and(|ext| ext == "md")
-                    && let Some(text) = read_markdown(&directory, &path)
+                } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "md") {
+                    match read_markdown(&directory, &path, self.max_file_bytes)
                         .map_err(|error| search_error(&path, error))?
-                {
-                    doc_count += 1;
-                    if let Some(hit) =
-                        self.match_document(path, &text, &mut total_words, &mut doc_freq)
                     {
-                        matches.push(hit);
+                        Markdown::Text(text) => {
+                            doc_count += 1;
+                            if let Some(hit) =
+                                self.match_document(path, &text, &mut total_words, &mut doc_freq)
+                            {
+                                matches.push(hit);
+                            }
+                        }
+                        Markdown::TooLarge => too_large.push(relative_name(&path)),
+                        Markdown::Unreadable => {}
                     }
                 }
             }
@@ -133,17 +159,23 @@ impl Search {
                 .total_cmp(left_score)
                 .then_with(|| left.path.cmp(&right.path))
         });
+        too_large.sort_unstable();
+        let total_matches = ranked.len();
+        let notice = (total_matches > self.limit).then(|| {
+            format!(
+                "{} of {total_matches} matches shown; repeat with \"limit\": {total_matches} for the rest",
+                self.limit
+            )
+        });
         Ok(SearchSavedResponse {
+            total_matches,
+            notice,
+            over_max_body_bytes: too_large,
             results: ranked
                 .into_iter()
                 .take(self.limit)
                 .map(|(hit, _)| SavedHit {
-                    path: hit
-                        .path
-                        .iter()
-                        .map(|part| part.to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("/"),
+                    path: relative_name(&hit.path),
                     title: hit.title,
                     snippet: hit.snippet,
                 })
@@ -236,30 +268,35 @@ impl DocumentMatch {
     }
 }
 
-fn read_markdown(directory: &Dir, path: &Path) -> io::Result<Option<String>> {
+fn read_markdown(directory: &Dir, path: &Path, max_bytes: usize) -> io::Result<Markdown> {
+    let max_bytes = max_bytes as u64;
     let canonical = directory.canonicalize(path)?;
     if canonical != path {
-        return Ok(None);
+        return Ok(Markdown::Unreadable);
     }
     let metadata = directory.symlink_metadata(&canonical)?;
-    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
-        return Ok(None);
+    if !metadata.is_file() {
+        return Ok(Markdown::Unreadable);
+    }
+    if metadata.len() > max_bytes {
+        return Ok(Markdown::TooLarge);
     }
     let file = directory.open(canonical)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
-        return Ok(None);
+    if !metadata.is_file() {
+        return Ok(Markdown::Unreadable);
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Ok(None);
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Ok(Markdown::TooLarge);
     }
     match String::from_utf8(bytes) {
-        Ok(text) => Ok(Some(text)),
+        Ok(text) => Ok(Markdown::Text(text)),
         Err(error) => {
             tracing::warn!(path = %path.display(), %error, "skipping non-UTF-8 Markdown");
-            Ok(None)
+            Ok(Markdown::Unreadable)
         }
     }
 }

@@ -146,6 +146,10 @@ mod inherited {
             .args([
                 "http",
                 "--listen-stdin",
+                "--max-body-bytes",
+                "1048576",
+                "--max-redirects",
+                "5",
                 "--max-sessions",
                 "8",
                 "--workspace-root",
@@ -186,7 +190,9 @@ mod inherited {
             .expect("tools/list must advertise search_saved on the inherited Unix listener");
         assert_eq!(tool["inputSchema"]["properties"]["query"]["type"], "string");
 
-        let response = session.search(json!({"query": "CAFÉ orbital"})).await?;
+        let response = session
+            .search(json!({"query": "CAFÉ orbital", "limit": 10}))
+            .await?;
         let results = response["result"]["structuredContent"]["results"]
             .as_array()
             .unwrap_or_else(|| panic!("missing search results: {response}"));
@@ -195,6 +201,10 @@ mod inherited {
             .map(|hit| hit["path"].as_str().unwrap())
             .collect();
         assert_eq!(paths, ["pages/primary.md", "a.md", "loose.md", "z.md"]);
+        assert_eq!(
+            response["result"]["structuredContent"]["over_max_body_bytes"],
+            json!(["oversized.md"])
+        );
         assert_eq!(results[0]["title"], "Café orbital: guide");
         assert_eq!(results[1]["title"], "Observation notes");
         assert_eq!(results[2]["title"], "loose");
@@ -212,14 +222,17 @@ mod inherited {
                 .len(),
             1
         );
-        let response = session.search(json!({"query": "unmatched-zyx"})).await?;
+        let response = session
+            .search(json!({"query": "unmatched-zyx", "limit": 10}))
+            .await?;
         assert_eq!(
             response["result"]["structuredContent"]["results"],
             json!([])
         );
         for arguments in [
-            json!({"query": " \t "}),
-            json!({"query": "orbital", "limit": 51}),
+            json!({"query": " \t ", "limit": 10}),
+            json!({"query": "orbital", "limit": 0}),
+            json!({"query": "orbital"}),
         ] {
             let response = session.search(arguments).await?;
             assert!(
@@ -231,14 +244,17 @@ mod inherited {
             std::fs::write(root.join(format!("quota-{index:02}.md")), "capacity")?;
         }
         for (arguments, count) in [
-            (json!({"query": "quota"}), 10),
-            (json!({"query": "quota", "limit": 50}), 50),
+            (json!({"query": "quota", "limit": 10}), 10),
+            (json!({"query": "quota", "limit": 51}), 51),
         ] {
             let response = session.search(arguments).await?;
             let results = response["result"]["structuredContent"]["results"]
                 .as_array()
                 .unwrap();
             assert_eq!(results.len(), count);
+            let content = &response["result"]["structuredContent"];
+            assert_eq!(content["total_matches"], 51);
+            assert_eq!(content["notice"].is_string(), count < 51, "{content}");
             assert_eq!(results[0]["snippet"], "quota-00");
         }
         Ok(())
@@ -347,7 +363,13 @@ async fn search_saved_finds_a_brokered_loopback_page_saved_over_stdio() -> Resul
     let forwarded = serve_forwarding_broker(&broker_socket)?;
     let mut command = binary();
     command
-        .arg("stdio")
+        .args([
+            "stdio",
+            "--max-body-bytes",
+            "1048576",
+            "--max-redirects",
+            "5",
+        ])
         .env("DEFUDDLE_WORKSPACE_ROOT", root.path())
         .env("KAGMUS_BROKER_SOCKET", &broker_socket);
     let client = Client.serve(TokioChildProcess::new(command)?).await?;
@@ -386,10 +408,9 @@ async fn search_saved_finds_a_brokered_loopback_page_saved_over_stdio() -> Resul
 
     let result = client
         .peer()
-        .call_tool(
-            CallToolRequestParams::new("search_saved")
-                .with_arguments(serde_json::from_value(json!({"query": "Example Domain"}))?),
-        )
+        .call_tool(CallToolRequestParams::new("search_saved").with_arguments(
+            serde_json::from_value(json!({"query": "Example Domain", "limit": 10}))?,
+        ))
         .await?;
     let content = result
         .structured_content
@@ -403,5 +424,36 @@ async fn search_saved_finds_a_brokered_loopback_page_saved_over_stdio() -> Resul
             .is_empty()
     );
     client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_limit_is_required_and_zero_is_refused_by_name() -> Result<(), Box<dyn Error>> {
+    for (arguments, named) in [
+        (&["stdio"][..], &["--max-body-bytes", "--max-redirects"][..]),
+        (
+            &["http", "--stateless", "--bind", "unbindable"],
+            &["--max-body-bytes", "--max-redirects"],
+        ),
+        (
+            &["stdio", "--max-body-bytes", "0", "--max-redirects", "5"],
+            &["--max-body-bytes"],
+        ),
+        (
+            &["stdio", "--max-body-bytes", "1024", "--max-redirects", "0"],
+            &["--max-redirects"],
+        ),
+    ] {
+        let output = binary()
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await?;
+        assert!(!output.status.success(), "{arguments:?}");
+        let diagnostic = String::from_utf8(output.stderr)?;
+        for flag in named {
+            assert!(diagnostic.contains(flag), "{flag}: {diagnostic}");
+        }
+    }
     Ok(())
 }

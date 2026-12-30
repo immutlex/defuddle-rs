@@ -79,12 +79,17 @@ tokio = {{ version = "1", features = ["rt", "macros"] }}
 """
 
     main_rs = f"""\
-use defuddle_rs::Defuddle;
+use defuddle_rs::{{Defuddle, FetchLimits}};
+use std::num::NonZeroUsize;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {{
     let url = {json.dumps(DEMO_URL)};
-    let result = Defuddle::fetch_and_parse(url).await.expect("fetch_and_parse failed");
+    let limits = FetchLimits {{
+        max_body_bytes: NonZeroUsize::new(4_194_304).unwrap(),
+        max_redirects: NonZeroUsize::new(5).unwrap(),
+    }};
+    let result = Defuddle::fetch_and_parse(url, limits).await.expect("fetch_and_parse failed");
 
     println!("Title: {{}}", result.title);
     println!("Site: {{}}", result.site.unwrap_or_else(|| "-".to_string()));

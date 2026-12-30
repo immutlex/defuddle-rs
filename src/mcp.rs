@@ -37,7 +37,7 @@ fn nullable_object_schema(_: &mut rmcp::schemars::SchemaGenerator) -> rmcp::sche
     schemars::json_schema!({"anyOf": [{"type": "object", "additionalProperties": {}}, {"type": "null"}]})
 }
 
-use crate::{Defuddle, DefuddleError, DefuddleResult};
+use crate::{Defuddle, DefuddleError, DefuddleResult, FetchLimits};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -123,28 +123,25 @@ pub struct DefuddleMcpServer {
     tool_router: ToolRouter<Self>,
     workspace_root: Option<PathBuf>,
     broker_socket: Option<PathBuf>,
-}
-
-impl Default for DefuddleMcpServer {
-    fn default() -> Self {
-        Self::new()
-    }
+    limits: FetchLimits,
 }
 
 impl DefuddleMcpServer {
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(limits: FetchLimits) -> Self {
         Self::with_options(
             std::env::var_os("DEFUDDLE_WORKSPACE_ROOT").map(PathBuf::from),
             std::env::var_os("KAGMUS_BROKER_SOCKET").map(PathBuf::from),
+            limits,
         )
     }
 
     #[must_use]
-    pub fn with_workspace_root(workspace_root: Option<PathBuf>) -> Self {
+    pub fn with_workspace_root(workspace_root: Option<PathBuf>, limits: FetchLimits) -> Self {
         Self::with_options(
             workspace_root,
             std::env::var_os("KAGMUS_BROKER_SOCKET").map(PathBuf::from),
+            limits,
         )
     }
 
@@ -152,15 +149,21 @@ impl DefuddleMcpServer {
     pub fn with_workspace_and_broker(
         workspace_root: Option<PathBuf>,
         broker_socket: Option<PathBuf>,
+        limits: FetchLimits,
     ) -> Self {
-        Self::with_options(workspace_root, broker_socket)
+        Self::with_options(workspace_root, broker_socket, limits)
     }
 
-    fn with_options(workspace_root: Option<PathBuf>, broker_socket: Option<PathBuf>) -> Self {
+    fn with_options(
+        workspace_root: Option<PathBuf>,
+        broker_socket: Option<PathBuf>,
+        limits: FetchLimits,
+    ) -> Self {
         Self {
             tool_router: Self::tool_router(),
             workspace_root,
             broker_socket,
+            limits,
         }
     }
 
@@ -183,12 +186,13 @@ impl DefuddleMcpServer {
         config: StreamableHttpServerConfig,
         workspace_root: Option<PathBuf>,
         max_sessions: NonZeroUsize,
+        limits: FetchLimits,
     ) -> HttpServer {
         let manager = session_manager();
         let sessions = connection::Sessions::new(Arc::clone(&manager), max_sessions);
         let config = config.with_legacy_session_mode(true);
         Router::new()
-            .nest_service(path, Self::service(config, workspace_root, manager))
+            .nest_service(path, Self::service(config, workspace_root, manager, limits))
             .layer(from_fn_with_state(sessions, connection::hold_sessions))
             .into_make_service_with_connect_info::<ClientConnection>()
     }
@@ -199,12 +203,13 @@ impl DefuddleMcpServer {
         path: &str,
         config: StreamableHttpServerConfig,
         workspace_root: Option<PathBuf>,
+        limits: FetchLimits,
     ) -> HttpServer {
         let config = config.with_legacy_session_mode(false);
         Router::new()
             .nest_service(
                 path,
-                Self::service(config, workspace_root, session_manager()),
+                Self::service(config, workspace_root, session_manager(), limits),
             )
             .into_make_service_with_connect_info::<ClientConnection>()
     }
@@ -214,6 +219,7 @@ impl DefuddleMcpServer {
         config: StreamableHttpServerConfig,
         workspace_root: Option<PathBuf>,
         manager: Arc<LocalSessionManager>,
+        limits: FetchLimits,
     ) -> StreamableHttpService<Self, LocalSessionManager> {
         let workspace_root = workspace_root
             .or_else(|| std::env::var_os("DEFUDDLE_WORKSPACE_ROOT").map(PathBuf::from));
@@ -223,6 +229,7 @@ impl DefuddleMcpServer {
                 Ok(Self::with_options(
                     workspace_root.clone(),
                     broker_socket.clone(),
+                    limits,
                 ))
             },
             manager,
@@ -392,14 +399,14 @@ impl DefuddleMcpServer {
 
     #[tool(
         name = "search_saved",
-        description = "Search saved Markdown under the configured workspace root and return ranked workspace-relative paths, titles, and snippets."
+        description = "Search saved Markdown under the configured workspace root and return up to `limit` ranked workspace-relative paths, titles, and snippets, with the total number of matches and the files too large to be read."
     )]
     pub async fn search_saved(
         &self,
         Parameters(request): Parameters<SearchSavedRequest>,
         context: RequestContext<RoleServer>,
     ) -> Result<Json<SearchSavedResponse>, ErrorData> {
-        let search = saved_search::Search::new(request)?;
+        let search = saved_search::Search::new(request, self.limits.max_body_bytes.get())?;
         let root = self.workspace_root("search_saved")?.to_owned();
         let cancellation = context.ct;
         tokio::task::spawn_blocking(move || search.run(&root, &cancellation))
@@ -432,8 +439,8 @@ impl DefuddleMcpServer {
 
     async fn fetch_and_parse(&self, url: &str) -> Result<DefuddleResult, DefuddleError> {
         match self.broker_socket.as_deref() {
-            Some(socket) => Defuddle::fetch_and_parse_with_broker(url, socket).await,
-            None => Defuddle::fetch_and_parse(url).await,
+            Some(socket) => Defuddle::fetch_and_parse_with_broker(url, socket, self.limits).await,
+            None => Defuddle::fetch_and_parse(url, self.limits).await,
         }
     }
 }

@@ -2,6 +2,7 @@ use std::error::Error;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
+use defuddle_rs::FetchLimits;
 use defuddle_rs::mcp::{ClientListener, DefuddleMcpServer};
 use rmcp::{
     ServiceExt,
@@ -30,10 +31,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 async fn run_stdio(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let options = CommonOptions::parse(args)?;
-    let server = options
-        .workspace_root
-        .map(|root| DefuddleMcpServer::with_workspace_root(Some(root)))
-        .unwrap_or_else(DefuddleMcpServer::new);
+    let limits = options.limits.required()?;
+    let server = match options.workspace_root {
+        Some(root) => DefuddleMcpServer::with_workspace_root(Some(root), limits),
+        None => DefuddleMcpServer::new(limits),
+    };
     let running = server.serve(stdio()).await?;
     running.waiting().await?;
     Ok(())
@@ -42,6 +44,7 @@ async fn run_stdio(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Err
 async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let options = HttpOptions::parse(args)?;
     let path = normalize_path(&options.path);
+    let limits = options.limits.required()?;
 
     let config = StreamableHttpServerConfig::default().with_json_response(options.json_response);
     // A limit is given exactly when there are sessions to limit.
@@ -51,8 +54,11 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
             config,
             options.workspace_root,
             max_sessions,
+            limits,
         ),
-        None => DefuddleMcpServer::stateless_http_router(&path, config, options.workspace_root),
+        None => {
+            DefuddleMcpServer::stateless_http_router(&path, config, options.workspace_root, limits)
+        }
     };
     if options.listen_stdin {
         #[cfg(unix)]
@@ -135,6 +141,45 @@ struct HttpOptions {
     stateless: bool,
     json_response: bool,
     max_sessions: Option<NonZeroUsize>,
+    limits: LimitFlags,
+}
+
+/// The limits every mode needs, as far as the command line has given them.
+#[derive(Debug, Clone, Default)]
+struct LimitFlags {
+    max_body_bytes: Option<NonZeroUsize>,
+    max_redirects: Option<NonZeroUsize>,
+}
+
+impl LimitFlags {
+    /// Reads the value of `flag` when it names a limit.
+    fn read(
+        &mut self,
+        flag: &str,
+        args: &mut impl Iterator<Item = String>,
+    ) -> Result<bool, Box<dyn Error>> {
+        let slot = match flag {
+            "--max-body-bytes" => &mut self.max_body_bytes,
+            "--max-redirects" => &mut self.max_redirects,
+            _ => return Ok(false),
+        };
+        *slot = Some(
+            expect_value(args, flag)?
+                .parse()
+                .map_err(|error| format!("{flag}: {error}"))?,
+        );
+        Ok(true)
+    }
+
+    fn required(&self) -> Result<FetchLimits, Box<dyn Error>> {
+        match (self.max_body_bytes, self.max_redirects) {
+            (Some(max_body_bytes), Some(max_redirects)) => Ok(FetchLimits {
+                max_body_bytes,
+                max_redirects,
+            }),
+            _ => Err("--max-body-bytes N and --max-redirects N are required".into()),
+        }
+    }
 }
 
 impl Default for HttpOptions {
@@ -147,6 +192,7 @@ impl Default for HttpOptions {
             stateless: false,
             json_response: false,
             max_sessions: None,
+            limits: LimitFlags::default(),
         }
     }
 }
@@ -178,7 +224,9 @@ impl HttpOptions {
                     std::process::exit(0);
                 }
                 other => {
-                    return Err(format!("unknown http option: {other}").into());
+                    if !options.limits.read(other, &mut args)? {
+                        return Err(format!("unknown http option: {other}").into());
+                    }
                 }
             }
         }
@@ -203,6 +251,7 @@ impl HttpOptions {
 #[derive(Debug, Clone, Default)]
 struct CommonOptions {
     workspace_root: Option<PathBuf>,
+    limits: LimitFlags,
 }
 
 impl CommonOptions {
@@ -218,7 +267,11 @@ impl CommonOptions {
                     print_help();
                     std::process::exit(0);
                 }
-                other => return Err(format!("unknown stdio option: {other}").into()),
+                other => {
+                    if !options.limits.read(other, &mut args)? {
+                        return Err(format!("unknown stdio option: {other}").into());
+                    }
+                }
             }
         }
         Ok(options)
@@ -244,9 +297,9 @@ fn normalize_path(path: &str) -> String {
 fn print_help() {
     eprintln!(
         "defuddle-mcp\n\n\
-Usage:\n  defuddle-mcp [stdio]\n  defuddle-mcp http [--bind ADDR | --listen-stdin] [--path PATH] (--max-sessions N | --stateless [--json-response])\n\n\
+Usage:\n  defuddle-mcp [stdio] --max-body-bytes N --max-redirects N\n  defuddle-mcp http --max-body-bytes N --max-redirects N [--bind ADDR | --listen-stdin] [--path PATH] (--max-sessions N | --stateless [--json-response])\n\n\
 Modes:\n  stdio   Run the MCP server over stdio (default)\n  http    Run the MCP server over streamable HTTP\n\n\
-Options:\n  --workspace-root DIR  Confine fetch_and_save_markdown and search_saved below this directory\n\n\
+Options:\n  --workspace-root DIR  Confine fetch_and_save_markdown and search_saved below this directory\n  --max-body-bytes N    Bytes of one fetched body or saved file held in memory; required, no default\n  --max-redirects N     Redirects one fetch follows; required, no default\n\n\
 HTTP options:\n  --bind ADDR         Listen address (default: {DEFAULT_BIND})\n  --listen-stdin      Serve an inherited Unix listening socket on stdin\n  --path PATH         HTTP mount path (default: {DEFAULT_PATH})\n  --stateless         Disable sessionful HTTP mode\n  --json-response     Return application/json in stateless mode\n  --max-sessions N    Sessions kept at once; required in sessionful mode, no default\n"
     );
 }

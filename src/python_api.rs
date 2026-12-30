@@ -155,14 +155,20 @@ impl DefuddleParser {
     pub fn fetch_and_parse_url(
         &self,
         url: String,
+        max_body_bytes: u64,
+        max_redirects: u64,
     ) -> Result<PythonDefuddleResult, PythonDefuddleError> {
+        let limits = crate::FetchLimits {
+            max_body_bytes: limit("max_body_bytes", max_body_bytes)?,
+            max_redirects: limit("max_redirects", max_redirects)?,
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| PythonDefuddleError::Runtime {
                 message: error.to_string(),
             })?;
-        let parsed = runtime.block_on(Defuddle::fetch_and_parse(&url))?;
+        let parsed = runtime.block_on(Defuddle::fetch_and_parse(&url, limits))?;
         Ok(parsed.into())
     }
 
@@ -182,4 +188,13 @@ impl DefuddleParser {
         let parsed = Defuddle::parse(&html, &url)?;
         Ok(parsed.into())
     }
+}
+
+fn limit(name: &str, value: u64) -> Result<std::num::NonZeroUsize, PythonDefuddleError> {
+    usize::try_from(value)
+        .ok()
+        .and_then(std::num::NonZeroUsize::new)
+        .ok_or_else(|| PythonDefuddleError::Runtime {
+            message: format!("{name} cannot be {value}"),
+        })
 }

@@ -2,6 +2,7 @@
 
 #[cfg(feature = "direct-fetch")]
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use flate2::read::MultiGzDecoder;
@@ -14,10 +15,16 @@ use crate::DefuddleError;
 
 #[cfg(not(feature = "direct-fetch"))]
 const DEFAULT_BROKER_SOCKET: &str = "/wing/broker.sock";
-const MAX_REDIRECTS: usize = 5;
-const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
-#[cfg(any(unix, feature = "direct-fetch"))]
-const MAX_ENCODED_BODY_BYTES: u64 = 16 * 1024 * 1024;
+
+/// What one fetch may hold in memory and how far it follows redirects. The
+/// caller gives both.
+#[derive(Debug, Clone, Copy)]
+pub struct FetchLimits {
+    /// Bytes of one response body, as received and as decoded.
+    pub max_body_bytes: NonZeroUsize,
+    /// Redirects followed before the fetch is refused.
+    pub max_redirects: NonZeroUsize,
+}
 
 struct FetchResponse {
     status: StatusCode,
@@ -27,27 +34,30 @@ struct FetchResponse {
 }
 
 /// Fetch an HTML document, routing redirects through the same transport for every hop.
-pub async fn get(url: &str) -> Result<String, DefuddleError> {
+pub async fn get(url: &str, limits: FetchLimits) -> Result<String, DefuddleError> {
     let broker_socket = std::env::var_os("KAGMUS_BROKER_SOCKET").map(PathBuf::from);
-    get_with_broker(url, broker_socket.as_deref()).await
+    get_with_broker(url, broker_socket.as_deref(), limits).await
 }
 
 pub(crate) async fn get_with_broker(
     url: &str,
     broker_socket: Option<&std::path::Path>,
+    limits: FetchLimits,
 ) -> Result<String, DefuddleError> {
+    let max_body_bytes = limits.max_body_bytes.get();
+    let max_redirects = limits.max_redirects.get();
     let mut current = parse_fetch_url(url)?;
 
-    for redirect_count in 0..=MAX_REDIRECTS {
-        let response = fetch_once(&current, broker_socket).await?;
+    for redirect_count in 0..=max_redirects {
+        let response = fetch_once(&current, broker_socket, max_body_bytes).await?;
 
         if response.status.is_redirection() {
             let location = response.location.ok_or_else(|| {
                 DefuddleError::Fetch(format!("{} returned a redirect without Location", current))
             })?;
-            if redirect_count == MAX_REDIRECTS {
+            if redirect_count == max_redirects {
                 return Err(DefuddleError::Fetch(format!(
-                    "redirect limit exceeded after {MAX_REDIRECTS} hops"
+                    "redirect limit exceeded after {max_redirects} hops (--max-redirects)"
                 )));
             }
             let joined = current.join(&location).map_err(|error| {
@@ -64,12 +74,11 @@ pub(crate) async fn get_with_broker(
             )));
         }
 
-        let body = decode_body(response.content_encoding.as_deref(), response.body)?;
-        if body.len() as u64 > MAX_BODY_BYTES {
-            return Err(DefuddleError::Fetch(format!(
-                "response body limit of {MAX_BODY_BYTES} bytes exceeded"
-            )));
-        }
+        let body = decode_body(
+            response.content_encoding.as_deref(),
+            response.body,
+            max_body_bytes,
+        )?;
         return Ok(String::from_utf8_lossy(&body).into_owned());
     }
 
@@ -93,19 +102,20 @@ fn parse_fetch_url(url: &str) -> Result<Url, DefuddleError> {
 async fn fetch_once(
     url: &Url,
     broker_socket: Option<&std::path::Path>,
+    max_body_bytes: usize,
 ) -> Result<FetchResponse, DefuddleError> {
     if let Some(socket) = broker_socket {
-        return fetch_via_broker(url, socket.to_owned()).await;
+        return fetch_via_broker(url, socket.to_owned(), max_body_bytes).await;
     }
 
     #[cfg(feature = "direct-fetch")]
     {
-        fetch_direct(url).await
+        fetch_direct(url, max_body_bytes).await
     }
 
     #[cfg(not(feature = "direct-fetch"))]
     {
-        fetch_via_broker(url, PathBuf::from(DEFAULT_BROKER_SOCKET)).await
+        fetch_via_broker(url, PathBuf::from(DEFAULT_BROKER_SOCKET), max_body_bytes).await
     }
 }
 
@@ -131,7 +141,11 @@ fn request_target(url: &Url) -> String {
 }
 
 #[cfg(unix)]
-async fn fetch_via_broker(url: &Url, socket: PathBuf) -> Result<FetchResponse, DefuddleError> {
+async fn fetch_via_broker(
+    url: &Url,
+    socket: PathBuf,
+    max_body_bytes: usize,
+) -> Result<FetchResponse, DefuddleError> {
     use bytes::Bytes;
     use http_body_util::Empty;
     use hyper::Request;
@@ -168,11 +182,15 @@ async fn fetch_via_broker(url: &Url, socket: PathBuf) -> Result<FetchResponse, D
     let response = sender.send_request(request).await.map_err(|error| {
         DefuddleError::Fetch(format!("broker request for {url} failed: {error}"))
     })?;
-    collect_response(response).await
+    collect_response(response, max_body_bytes).await
 }
 
 #[cfg(not(unix))]
-async fn fetch_via_broker(_url: &Url, socket: PathBuf) -> Result<FetchResponse, DefuddleError> {
+async fn fetch_via_broker(
+    _url: &Url,
+    socket: PathBuf,
+    _max_body_bytes: usize,
+) -> Result<FetchResponse, DefuddleError> {
     Err(DefuddleError::Fetch(format!(
         "Kagmus Unix broker {} is unsupported on this platform",
         socket.display()
@@ -182,6 +200,7 @@ async fn fetch_via_broker(_url: &Url, socket: PathBuf) -> Result<FetchResponse, 
 #[cfg(unix)]
 async fn collect_response(
     response: hyper::Response<hyper::body::Incoming>,
+    max_body_bytes: usize,
 ) -> Result<FetchResponse, DefuddleError> {
     use hyper::header::{CONTENT_ENCODING, LOCATION};
 
@@ -211,9 +230,9 @@ async fn collect_response(
         let frame =
             frame.map_err(|error| DefuddleError::Fetch(format!("read response body: {error}")))?;
         if let Ok(chunk) = frame.into_data() {
-            if body.len() as u64 + chunk.len() as u64 > MAX_ENCODED_BODY_BYTES {
+            if chunk.len() > max_body_bytes - body.len() {
                 return Err(DefuddleError::Fetch(format!(
-                    "encoded response body limit of {MAX_ENCODED_BODY_BYTES} bytes exceeded"
+                    "encoded response body limit of {max_body_bytes} bytes (--max-body-bytes) exceeded"
                 )));
             }
             body.extend_from_slice(&chunk);
@@ -242,7 +261,7 @@ fn http_client_builder() -> reqwest::ClientBuilder {
 }
 
 #[cfg(feature = "direct-fetch")]
-async fn fetch_direct(url: &Url) -> Result<FetchResponse, DefuddleError> {
+async fn fetch_direct(url: &Url, max_body_bytes: usize) -> Result<FetchResponse, DefuddleError> {
     use reqwest::header::ACCEPT_ENCODING as REQWEST_ACCEPT_ENCODING;
     use reqwest::redirect::Policy;
 
@@ -320,9 +339,9 @@ async fn fetch_direct(url: &Url) -> Result<FetchResponse, DefuddleError> {
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         DefuddleError::Fetch(format!("read direct response body for {url}: {error}"))
     })? {
-        if body.len() as u64 + chunk.len() as u64 > MAX_ENCODED_BODY_BYTES {
+        if chunk.len() > max_body_bytes - body.len() {
             return Err(DefuddleError::Fetch(format!(
-                "encoded response body limit of {MAX_ENCODED_BODY_BYTES} bytes exceeded"
+                "encoded response body limit of {max_body_bytes} bytes (--max-body-bytes) exceeded"
             )));
         }
         body.extend_from_slice(&chunk);
@@ -381,7 +400,11 @@ fn validate_resolved_address(address: IpAddr) -> Result<(), DefuddleError> {
     }
 }
 
-fn decode_body(content_encoding: Option<&str>, body: Vec<u8>) -> Result<Vec<u8>, DefuddleError> {
+fn decode_body(
+    content_encoding: Option<&str>,
+    body: Vec<u8>,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, DefuddleError> {
     let normalized = content_encoding
         .unwrap_or("identity")
         .trim()
@@ -394,7 +417,7 @@ fn decode_body(content_encoding: Option<&str>, body: Vec<u8>) -> Result<Vec<u8>,
             let decoder = MultiGzDecoder::new(body.as_slice());
             let mut decoded = Vec::new();
             decoder
-                .take(MAX_BODY_BYTES + 1)
+                .take((max_body_bytes as u64).saturating_add(1))
                 .read_to_end(&mut decoded)
                 .map_err(|error| {
                     DefuddleError::Fetch(format!("decode gzip response body: {error}"))
@@ -407,9 +430,9 @@ fn decode_body(content_encoding: Option<&str>, body: Vec<u8>) -> Result<Vec<u8>,
             )));
         }
     };
-    if decoded.len() as u64 > MAX_BODY_BYTES {
+    if decoded.len() > max_body_bytes {
         return Err(DefuddleError::Fetch(format!(
-            "response body limit of {MAX_BODY_BYTES} bytes exceeded"
+            "response body limit of {max_body_bytes} bytes (--max-body-bytes) exceeded"
         )));
     }
     Ok(decoded)

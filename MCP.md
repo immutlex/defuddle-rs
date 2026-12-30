@@ -18,10 +18,16 @@
 
 `search_saved` searches Markdown recursively under the same workspace root as
 `fetch_and_save_markdown` (`--workspace-root DIR` or `DEFUDDLE_WORKSPACE_ROOT`).
-Pass `{"query":"example domain","limit":10}`; `limit` is optional (1–50, default
-10). The response contains a `results` array of ranked `{path, title, snippet}`
-objects. Paths are workspace-relative. Search skips symlinks and files larger
-than 1 MiB. No matches returns an empty `results` array.
+Pass `{"query":"example domain","limit":10}`; `limit` is required and at least 1.
+The response contains a `results` array of ranked `{path, title, snippet}`
+objects and `total_matches`; when there are more matches than `limit`, `notice`
+says how to get the rest. A `snippet` is at most 240 characters; `path` names the
+whole document. Paths are workspace-relative. Search skips symlinks. Files longer
+than `--max-body-bytes` are not searched and are listed in
+`over_max_body_bytes`. No matches returns an empty `results` array.
+
+Neither `--max-body-bytes` (one fetched body or saved file held in memory) nor
+`--max-redirects` has a default: the server does not start without both.
 
 ## Build
 
@@ -40,13 +46,13 @@ npm run build:mcp:release
 Run the MCP server over stdio:
 
 ```bash
-target/release/defuddle-mcp
+target/release/defuddle-mcp stdio --max-body-bytes 4194304 --max-redirects 5
 ```
 
 You can also spell the mode explicitly:
 
 ```bash
-target/release/defuddle-mcp stdio
+target/release/defuddle-mcp stdio --max-body-bytes 4194304 --max-redirects 5
 ```
 
 ### Example MCP config
@@ -56,6 +62,7 @@ target/release/defuddle-mcp stdio
   "mcpServers": {
     "defuddle": {
       "command": "/absolute/path/to/defuddle-rs/target/release/defuddle-mcp",
+      "args": ["stdio", "--max-body-bytes", "4194304", "--max-redirects", "5"],
       "cwd": "/absolute/path/to/defuddle-rs"
     }
   }
@@ -67,13 +74,13 @@ target/release/defuddle-mcp stdio
 Run the MCP server over streamable HTTP:
 
 ```bash
-target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp --max-sessions 128
+target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp --max-sessions 128 --max-body-bytes 4194304 --max-redirects 5
 ```
 
 For stateless JSON responses instead of SSE framing:
 
 ```bash
-target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp --stateless --json-response
+target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp --stateless --json-response --max-body-bytes 4194304 --max-redirects 5
 ```
 
 ### HTTP endpoint

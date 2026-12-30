@@ -72,7 +72,7 @@ def main() -> int:
         "from defuddle import DefuddleParser\n"
         f'url = "{DEMO_URL}"\n'
         "parser = DefuddleParser()\n"
-        "result = parser.fetch_and_parse_url(url)\n"
+        "result = parser.fetch_and_parse_url(url, 4194304, 5)\n"
         'print(f"Title: {result.title}")\n'
         'print(f"Site: {result.site or \'-\'}")\n'
         'print(f"Author: {result.author or \'-\'}")\n'

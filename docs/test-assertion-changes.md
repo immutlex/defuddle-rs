@@ -56,3 +56,13 @@ WHY: the server learned that a connection had closed only after its socket had, 
 
 - `streamable_http_server_lists_defuddle_tools`, `an_embedded_server_keeps_to_its_session_limit`.
   OLD: served the server on a tokio listener. NEW: on a `ClientListener` around it.
+
+## Fetch and search limits have no default
+
+WHY: a limit has no hidden default, and nothing is cut or skipped without saying so.
+
+- Every test that starts `defuddle-mcp` or builds a `DefuddleMcpServer`. OLD: a fetch was bounded at 4 MiB decoded,
+  16 MiB encoded and 5 redirects. NEW: `--max-body-bytes` / `--max-redirects` (`FetchLimits`) are given.
+- `search_saved_lists_and_ranks_confined_markdown_on_inherited_http`. OLD: `limit` was optional (default 10) and 51 was
+  refused; files over 1 MiB were skipped silently. NEW: `limit` is required, 0 and a missing `limit` are refused, 51 is
+  served, the answer carries `total_matches` and `notice`, and `over_max_body_bytes` names the oversized file.

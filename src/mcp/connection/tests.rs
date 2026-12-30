@@ -450,6 +450,10 @@ mod served {
                 Ok(DefuddleMcpServer::with_workspace_and_broker(
                     None,
                     Some(broker_path.clone()),
+                    crate::FetchLimits {
+                        max_body_bytes: std::num::NonZeroUsize::new(4_194_304).unwrap(),
+                        max_redirects: std::num::NonZeroUsize::new(5).unwrap(),
+                    },
                 ))
             },
             manager,
