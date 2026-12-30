@@ -107,3 +107,13 @@ WHY: a limit has no hidden default, and nothing is cut or skipped without saying
   `an_empty_resume_releases_nothing`, removed. OLD: they asserted what was owed to a client and when a stream delivered
   it. NEW: nothing is owed to a client; `tests/mcp_http_test.rs` reads outcomes by id. WHY: same.
 
+
+## A write's outcome is read under the MCP checks
+
+- `tests/mcp_http_test.rs`, `outcome` (the helper of the outcome tests). OLD: it sent no `Content-Type`. NEW: it sends
+  `application/json`. WHY: the outcome route refuses any other with `415`.
+- Same file, `streamable_http_server_lists_defuddle_tools`. OLD: it passed `OutcomeLimits` to
+  `stateless_http_router`. NEW: it passes none. WHY: a stateless server keeps no outcome and the router takes none; the
+  test did not compile.
+- Same file, `a_full_store_drops_the_outcome_kept_longest_and_keeps_no_large_answer`. The assertions are the same: with
+  one outcome a session, the one that makes way is still the one kept longest.

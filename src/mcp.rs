@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use axum::Extension;
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::connect_info::IntoMakeServiceWithConnectInfo;
 use axum::middleware::from_fn_with_state;
 use axum::routing::post;
@@ -36,9 +37,11 @@ pub use connection::{ClientConnection, ClientIo, ClientListener, ClientSocket};
 /// not have the answer, and how large the answer kept in one may be.
 #[derive(Debug, Clone, Copy)]
 pub struct OutcomeLimits {
-    /// The one kept longest makes way.
+    /// When that many are held, the oldest of the session that has the most
+    /// makes way.
     pub kept_outcomes: NonZeroUsize,
-    /// A larger answer is kept as ended, without it.
+    /// A larger answer is kept as ended, without it. A write whose request id
+    /// is longer is refused.
     pub kept_outcome_bytes: NonZeroUsize,
 }
 
@@ -206,6 +209,11 @@ impl DefuddleMcpServer {
         outcome_limits: OutcomeLimits,
     ) -> HttpServer {
         let manager = session_manager();
+        let allowed = Arc::new(outcomes::Allowed {
+            hosts: config.allowed_hosts.clone(),
+            origins: config.allowed_origins.clone(),
+        });
+        let max_request_bytes = config.max_request_body_bytes;
         let sessions = connection::Sessions::new(
             Arc::clone(&manager),
             max_sessions,
@@ -223,7 +231,10 @@ impl DefuddleMcpServer {
         Router::new()
             .route(
                 &format!("{}/outcome", path.trim_end_matches('/')),
-                post(outcomes::read).with_state(outcomes),
+                post(outcomes::read)
+                    .with_state(outcomes)
+                    .layer(DefaultBodyLimit::max(max_request_bytes))
+                    .layer(from_fn_with_state(allowed, outcomes::check_route)),
             )
             .fallback_service(mcp)
             .into_make_service_with_connect_info::<ClientConnection>()
@@ -512,13 +523,15 @@ impl ServerHandler for DefuddleMcpServer {
             ),
             None => (None, None),
         };
+        // A call that keeps no outcome holds its place to the tool's end too.
+        let (started, _running) = match write {
+            Some(write) => (Some(write.start(running)), None),
+            None => (None, running),
+        };
         let call = ToolCallContext::new(self, request, context);
         let result = self.tool_router.call(call).await;
-        // The session first, so that whoever reads the outcome finds its place
-        // free.
-        drop(running);
-        if let Some(write) = write {
-            write.answered(&result);
+        if let Some(started) = started {
+            started.answered(&result);
         }
         result
     }

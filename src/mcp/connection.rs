@@ -69,8 +69,8 @@ pub(super) struct Sessions {
     max: NonZeroUsize,
     /// The most a request's body may be.
     max_request_bytes: usize,
-    /// The tools that change nothing; a call of any other is a write.
-    read_only: HashSet<String>,
+    /// The listed tools that may change something.
+    write_tools: HashSet<String>,
     kept: Mutex<Kept>,
     /// Held to accept a request, and to remove and close a session, so that a
     /// session is never closed under a request just accepted, and one that is
@@ -349,11 +349,12 @@ impl Sessions {
         max: NonZeroUsize,
         max_request_bytes: usize,
     ) -> Arc<Self> {
-        let read_only = super::DefuddleMcpServer::tool_router()
+        let write_tools = super::DefuddleMcpServer::tool_router()
             .list_all()
             .into_iter()
             .filter(|tool| {
-                tool.annotations
+                !tool
+                    .annotations
                     .as_ref()
                     .is_some_and(|annotations| annotations.read_only_hint == Some(true))
             })
@@ -363,7 +364,7 @@ impl Sessions {
             manager,
             max,
             max_request_bytes,
-            read_only,
+            write_tools,
             kept: Mutex::default(),
             gate: tokio::sync::Mutex::default(),
         })
@@ -478,12 +479,14 @@ impl Sessions {
         }))
     }
 
-    /// Whether the message calls a tool that may change something.
+    /// Whether the message calls a listed tool that may change something, under
+    /// an ID its client can ask for.
     fn writes(&self, message: &serde_json::Value) -> bool {
-        message["method"] == "tools/call"
+        (message["id"].is_string() || message["id"].is_number())
+            && message["method"] == "tools/call"
             && message["params"]["name"]
                 .as_str()
-                .is_some_and(|name| !self.read_only.contains(name))
+                .is_some_and(|name| self.write_tools.contains(name))
     }
 
     /// Records the stream `opening` was waiting for: the session is listening
@@ -861,8 +864,11 @@ async fn named(
         if sessions.writes(&message)
             && let Some(outcomes) = request.extensions().get::<Arc<Outcomes>>().cloned()
         {
-            let write = outcomes.begin(id.to_string(), message["id"].clone());
-            request.extensions_mut().insert(Arc::new(write));
+            let write = match outcomes.begin(id.to_string(), message["id"].clone()) {
+                Ok(write) => Arc::new(write),
+                Err(refusal) => return *refusal,
+            };
+            request.extensions_mut().insert(write);
         }
         request.extensions_mut().insert(Arc::clone(running));
     }

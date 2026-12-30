@@ -218,7 +218,8 @@ target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp --max-session
 ```
 
 The limit flags override `defuddle-limits.toml`, which sits beside the program
-(a build puts it there) and may replace them. See [MCP.md](MCP.md).
+(a build puts it there) and may replace them. A client that did not have the
+answer to a write reads it with `POST <path>/outcome`. See [MCP.md](MCP.md).
 
 Current tools:
 

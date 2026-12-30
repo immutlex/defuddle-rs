@@ -13,8 +13,10 @@ max_redirects = 5
 max_message_bytes = 8388608
 
 # Outcomes of writes a sessionful HTTP server keeps, for a client that did not
-# have the answer. The one kept longest makes way.
+# have the answer. When that many are held, the oldest of the session that has
+# the most makes way.
 kept_outcomes = 256
 
-# Bytes of one answer kept in its outcome. A larger one is kept without it.
+# Bytes of one answer kept in its outcome. A larger one is kept without it. Also
+# the longest request id of a write: a longer one is refused.
 kept_outcome_bytes = 65536

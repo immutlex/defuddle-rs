@@ -134,23 +134,36 @@ refused with `503`. No clock ends a session: the order of events decides.
 
 ### A write's outcome
 
-A client that did not have the answer to a write (a call of a tool not marked
-read-only) reads it with `POST <path>/outcome` (by default `/mcp/outcome`) and
-the body `{"sessionId": "<Mcp-Session-Id>", "requestId": <the call's JSON-RPC id>}`.
+A client that did not have the answer to a write (a call of a listed tool not
+marked read-only, under a string or number id) reads it with
+`POST <path>/outcome` (by default `/mcp/outcome`),
+`Content-Type: application/json` and the body
+`{"sessionId": "<Mcp-Session-Id>", "requestId": <the call's JSON-RPC id>}`.
 Like the MCP endpoint it asks for no sign-in: the session ID is what only its
-client knows. It works after the session has ended, and a read of a write that
-still runs is answered when the write ends.
+client knows. It takes the `Host` names of the MCP endpoint, its `Origin` names
+where the server sets any, and its body limit. It works after the session has
+ended, and a read of a write that still runs is answered when the write ends.
 
-- `200` `{"state":"ended","error":…,"answer":…}`: the JSON-RPC response or error.
-- `200` `{"state":"ended","error":…,"message":…}`: it ended, with success or with
-  an error, and the answer was too large to keep.
-- `404` `{"state":"not kept",…}`: no outcome is kept under this id. This does not
-  say that nothing was written.
+| Status | Meaning |
+|---|---|
+| `200` `{"state":"ended","error":…,"answer":…}` | The JSON-RPC response or error. |
+| `200` `{"state":"ended","error":…,"message":…}` | It ended and no answer is kept: it was too large, or the tool stopped without one and what it did before is not known. |
+| `200` `{"state":"refused","error":true,…}` | It was refused before its tool ran. |
+| `400` | The body names no session id with a string or number request id, or there is no readable `Host`. |
+| `403` | The `Host` or `Origin` is not allowed. |
+| `404` `{"state":"not kept",…}` | No outcome is kept under this id. This does not say that nothing was written. |
+| `413` | The body is longer than `--max-message-bytes`. |
+| `415` | The `Content-Type` is not `application/json`. |
 
-Outcomes are held in memory and never logged. At most `kept_outcomes`
-(`--kept-outcomes`) are kept, the one kept longest making way, each with an
-answer of at most `kept_outcome_bytes` (`--kept-outcome-bytes`). After a restart
-none is kept. A stateless server keeps none.
+A request id names the newest call made under it, a refused one included. While
+a call runs, a second one under its id is refused with `409`; a request id longer
+than `kept_outcome_bytes` is refused with `400`. Neither reaches a tool.
+
+Outcomes are held in memory; the store that keeps them logs nothing. At most
+`kept_outcomes` (`--kept-outcomes`) are kept; then the oldest outcome of the
+session that holds the most makes way. An answer is kept up to
+`kept_outcome_bytes` (`--kept-outcome-bytes`). After a restart none is kept. A
+stateless server keeps none.
 
 An ended session answers `404 Not Found`, and the client initializes again.
 
