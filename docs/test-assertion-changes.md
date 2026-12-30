@@ -57,6 +57,12 @@ WHY: the server learned that a connection had closed only after its socket had, 
 - `streamable_http_server_lists_defuddle_tools`, `an_embedded_server_keeps_to_its_session_limit`.
   OLD: served the server on a tokio listener. NEW: on a `ClientListener` around it.
 
+## The limits file is opened for a value
+
+- `an_unusable_limits_file_is_refused_by_name_before_anything_starts`. OLD: refused also when flags gave every number.
+  NEW: refused when one number is left to the file; `flags_for_every_limit_need_no_limits_file` serves without it.
+  WHY: a file that decides nothing isn't required.
+
 ## Fetch and search limits have no default
 
 WHY: a limit has no hidden default, and nothing is cut or skipped without saying so.

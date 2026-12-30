@@ -38,9 +38,9 @@ fn an_unusable_limits_file_is_refused_by_name_before_anything_starts() {
     ];
     for (limits, named) in cases {
         let (_folder, program) = alone(limits.as_deref());
-        // Flags for every number do not excuse the file.
+        // One number is left out, and the whole file is checked for it.
         let output = Command::new(program)
-            .args(["stdio", "--max-body-bytes", "1024", "--max-redirects", "5"])
+            .args(["stdio", "--max-body-bytes", "1024"])
             .args(["--max-message-bytes", "1024"])
             .stdin(Stdio::null())
             .output()
@@ -51,6 +51,32 @@ fn an_unusable_limits_file_is_refused_by_name_before_anything_starts() {
             assert!(diagnostic.contains(named), "{named}: {diagnostic}");
         }
     }
+}
+
+#[test]
+fn flags_for_every_limit_need_no_limits_file() {
+    let (_folder, program) = alone(None);
+    let mut child = Command::new(program)
+        .args(["http", "--stateless", "--bind", "127.0.0.1:0"])
+        .args(["--max-body-bytes", "1024", "--max-redirects", "2"])
+        .args(["--max-message-bytes", "2048"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let line = BufReader::new(child.stderr.take().unwrap())
+        .lines()
+        .next()
+        .unwrap()
+        .unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(
+        line.ends_with(
+            " max_body_bytes=1024(operator) max_redirects=2(operator) \
+             max_message_bytes=2048(operator)"
+        ),
+        "{line}"
+    );
 }
 
 #[test]

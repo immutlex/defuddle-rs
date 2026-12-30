@@ -254,23 +254,31 @@ impl LimitFlags {
         Ok(true)
     }
 
-    /// The operator's value of each limit, or else the file's. The file must be
-    /// usable even when flags give every value.
+    /// The operator's value of each limit, or else the file's. The file is
+    /// opened when a value is first needed from it.
     fn chosen(&self) -> Result<Limits, Box<dyn Error>> {
-        let file = LimitsFile::load()?;
-        let pick = |name: &str, operator: Option<NonZeroUsize>, file: NonZeroUsize| {
-            let (value, source) = operator.map_or((file, "file"), |value| (value, "operator"));
-            (value, format!(" {name}={value}({source})"))
+        let mut opened: Option<LimitsFile> = None;
+        let mut pick = |name: &str,
+                        operator: Option<NonZeroUsize>,
+                        from_file: fn(&LimitsFile) -> NonZeroUsize|
+         -> Result<(NonZeroUsize, String), Box<dyn Error>> {
+            let (value, source) = match (operator, &opened) {
+                (Some(value), _) => (value, "operator"),
+                (None, Some(file)) => (from_file(file), "file"),
+                (None, None) => (from_file(opened.insert(LimitsFile::load()?)), "file"),
+            };
+            Ok((value, format!(" {name}={value}({source})")))
         };
-        let (max_body_bytes, body) =
-            pick("max_body_bytes", self.max_body_bytes, file.max_body_bytes);
-        let (max_redirects, redirects) =
-            pick("max_redirects", self.max_redirects, file.max_redirects);
-        let (max_message_bytes, message) = pick(
-            "max_message_bytes",
-            self.max_message_bytes,
-            file.max_message_bytes,
-        );
+        let (max_body_bytes, body) = pick("max_body_bytes", self.max_body_bytes, |file| {
+            file.max_body_bytes
+        })?;
+        let (max_redirects, redirects) = pick("max_redirects", self.max_redirects, |file| {
+            file.max_redirects
+        })?;
+        let (max_message_bytes, message) =
+            pick("max_message_bytes", self.max_message_bytes, |file| {
+                file.max_message_bytes
+            })?;
         Ok(Limits {
             fetch: FetchLimits {
                 max_body_bytes,
@@ -436,7 +444,7 @@ fn print_help() {
         "defuddle-mcp\n\n\
 Usage:\n  defuddle-mcp [stdio] [limits]\n  defuddle-mcp http [limits] [--bind ADDR | --listen-stdin] [--path PATH] (--max-sessions N | --stateless [--json-response])\n\n\
 Modes:\n  stdio   Run the MCP server over stdio (default)\n  http    Run the MCP server over streamable HTTP\n\n\
-Options:\n  --workspace-root DIR  Confine fetch_and_save_markdown and search_saved below this directory\n\nLimits (each overrides {LIMITS_FILE} beside the program, which must be there):\n  --max-body-bytes N    Bytes of one fetched body or saved file held in memory\n  --max-redirects N     Redirects one fetch follows\n  --max-message-bytes N Bytes of one incoming MCP message held in memory\n\n\
+Options:\n  --workspace-root DIR  Confine fetch_and_save_markdown and search_saved below this directory\n\nLimits (each overrides {LIMITS_FILE} beside the program, read for the values no flag gives):\n  --max-body-bytes N    Bytes of one fetched body or saved file held in memory\n  --max-redirects N     Redirects one fetch follows\n  --max-message-bytes N Bytes of one incoming MCP message held in memory\n\n\
 HTTP options:\n  --bind ADDR         Listen address (default: {DEFAULT_BIND})\n  --listen-stdin      Serve an inherited Unix listening socket on stdin\n  --path PATH         HTTP mount path (default: {DEFAULT_PATH})\n  --stateless         Disable sessionful HTTP mode\n  --json-response     Return application/json in stateless mode\n  --max-sessions N    Sessions kept at once; required in sessionful mode, no default\n"
     );
 }
