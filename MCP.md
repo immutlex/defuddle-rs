@@ -67,7 +67,7 @@ target/release/defuddle-mcp stdio
 Run the MCP server over streamable HTTP:
 
 ```bash
-target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp
+target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp --max-sessions 128
 ```
 
 For stateless JSON responses instead of SSE framing:
@@ -94,8 +94,9 @@ No duration ends a session or a request. A session ends:
 - on the client's `DELETE`;
 - when its last connection closes, if the client had opened the event stream
   (`GET`). A client that only posts keeps its session between connections;
-- to make room. At most `--max-sessions` (default 128) are kept. A new client
-  then ends the session that has been without a connection the longest, and is
+- to make room. `--max-sessions` is how many are kept; it has no default, and
+  without `--stateless` the server does not start without it. A new client
+  at the limit ends the session that has been without a connection the longest, and is
   refused with `503` if every session has a connection or a running request.
 
 An ended session answers `404 Not Found`, and the client initializes again.

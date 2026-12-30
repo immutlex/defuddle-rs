@@ -214,7 +214,7 @@ target/release/defuddle-mcp stdio
 Run over HTTP:
 
 ```bash
-target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp
+target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp --max-sessions 128
 ```
 
 Current tools:

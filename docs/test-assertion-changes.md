@@ -35,3 +35,10 @@
 - NEW: neither has a limit; the server is waited for by its own "listening"
   line or its exit, and a server already on the port now fails the run.
 - WHY: an elapsed time does not decide whether a test passes.
+
+## Session limit has no default
+
+- OLD: `defuddle-mcp http` started without `--max-sessions` and kept 128.
+- NEW: without `--stateless` it refuses to start and names `--max-sessions`;
+  with `--stateless` it refuses the flag.
+- WHY: a limit has no hidden default.

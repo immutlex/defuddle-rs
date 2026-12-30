@@ -2,6 +2,7 @@ use std::error::Error;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
+use axum::Router;
 use defuddle_rs::mcp::{ClientConnection, DefuddleMcpServer};
 use rmcp::{
     ServiceExt,
@@ -10,7 +11,6 @@ use rmcp::{
 
 const DEFAULT_BIND: &str = "127.0.0.1:8080";
 const DEFAULT_PATH: &str = "/mcp";
-const DEFAULT_MAX_SESSIONS: NonZeroUsize = NonZeroUsize::new(128).unwrap();
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -47,13 +47,17 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(!options.stateless)
         .with_json_response(options.json_response);
-    let service = DefuddleMcpServer::streamable_http_router(
-        &path,
-        config,
-        options.workspace_root,
-        options.max_sessions,
-    )
-    .into_make_service_with_connect_info::<ClientConnection>();
+    // A limit is given exactly when there are sessions to limit.
+    let router = match options.max_sessions {
+        Some(max_sessions) => DefuddleMcpServer::streamable_http_router(
+            &path,
+            config,
+            options.workspace_root,
+            max_sessions,
+        ),
+        None => stateless_router(&path, config, options.workspace_root),
+    };
+    let service = router.into_make_service_with_connect_info::<ClientConnection>();
     if options.listen_stdin {
         #[cfg(unix)]
         {
@@ -79,6 +83,19 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
 
     axum::serve(listener, service).await?;
     Ok(())
+}
+
+/// A server that keeps no sessions.
+fn stateless_router(
+    path: &str,
+    config: StreamableHttpServerConfig,
+    workspace_root: Option<PathBuf>,
+) -> Router {
+    let workspace_root =
+        workspace_root.or_else(|| std::env::var_os("DEFUDDLE_WORKSPACE_ROOT").map(PathBuf::from));
+    let service =
+        DefuddleMcpServer::streamable_http_service_with_workspace_root(config, workspace_root);
+    Router::new().nest_service(path, service)
 }
 
 /// Refuse an inherited stdin that is not a listening stream socket. Without this, a
@@ -133,7 +150,7 @@ struct HttpOptions {
     workspace_root: Option<PathBuf>,
     stateless: bool,
     json_response: bool,
-    max_sessions: NonZeroUsize,
+    max_sessions: Option<NonZeroUsize>,
 }
 
 impl Default for HttpOptions {
@@ -145,7 +162,7 @@ impl Default for HttpOptions {
             workspace_root: None,
             stateless: false,
             json_response: false,
-            max_sessions: DEFAULT_MAX_SESSIONS,
+            max_sessions: None,
         }
     }
 }
@@ -164,9 +181,11 @@ impl HttpOptions {
                         Some(PathBuf::from(expect_value(&mut args, "--workspace-root")?))
                 }
                 "--max-sessions" => {
-                    options.max_sessions = expect_value(&mut args, "--max-sessions")?
-                        .parse()
-                        .map_err(|error| format!("--max-sessions: {error}"))?
+                    options.max_sessions = Some(
+                        expect_value(&mut args, "--max-sessions")?
+                            .parse()
+                            .map_err(|error| format!("--max-sessions: {error}"))?,
+                    )
                 }
                 "--stateless" => options.stateless = true,
                 "--json-response" => options.json_response = true,
@@ -185,6 +204,12 @@ impl HttpOptions {
         }
         if options.json_response && !options.stateless {
             return Err("--json-response requires --stateless".into());
+        }
+        if !options.stateless && options.max_sessions.is_none() {
+            return Err("--max-sessions N is required without --stateless".into());
+        }
+        if options.stateless && options.max_sessions.is_some() {
+            return Err("--max-sessions cannot be combined with --stateless".into());
         }
 
         Ok(options)
@@ -235,9 +260,9 @@ fn normalize_path(path: &str) -> String {
 fn print_help() {
     eprintln!(
         "defuddle-mcp\n\n\
-Usage:\n  defuddle-mcp [stdio]\n  defuddle-mcp http [--bind ADDR | --listen-stdin] [--path PATH] [--stateless --json-response] [--max-sessions N]\n\n\
+Usage:\n  defuddle-mcp [stdio]\n  defuddle-mcp http [--bind ADDR | --listen-stdin] [--path PATH] (--max-sessions N | --stateless [--json-response])\n\n\
 Modes:\n  stdio   Run the MCP server over stdio (default)\n  http    Run the MCP server over streamable HTTP\n\n\
 Options:\n  --workspace-root DIR  Confine fetch_and_save_markdown and search_saved below this directory\n\n\
-HTTP options:\n  --bind ADDR         Listen address (default: {DEFAULT_BIND})\n  --listen-stdin      Serve an inherited Unix listening socket on stdin\n  --path PATH         HTTP mount path (default: {DEFAULT_PATH})\n  --stateless         Disable sessionful HTTP mode\n  --json-response     Return application/json in stateless mode\n  --max-sessions N    Sessions kept at once (default: {DEFAULT_MAX_SESSIONS})\n"
+HTTP options:\n  --bind ADDR         Listen address (default: {DEFAULT_BIND})\n  --listen-stdin      Serve an inherited Unix listening socket on stdin\n  --path PATH         HTTP mount path (default: {DEFAULT_PATH})\n  --stateless         Disable sessionful HTTP mode\n  --json-response     Return application/json in stateless mode\n  --max-sessions N    Sessions kept at once; required in sessionful mode, no default\n"
     );
 }
