@@ -8,19 +8,24 @@
 //! whose listening stream was cut longest ago and that has sent nothing since
 //! (a proxy can keep its connection open for a client that is gone). A session
 //! with a running request, or whose answer to a request has not been handed to
-//! its connection, is never ended for room. A session that is listening, or that
+//! its connection, is never ended for room. A call of a tool that may change
+//! something is a write: until its whole answer is handed over, from the request
+//! or from a resume of its stream, its outcome is owed and the session is not
+//! ended for room. A call refused with a 4xx ran nothing and owes nothing. A session that is listening, or that
 //! never listened and has a connection, is not ended either. When there is none
 //! to end, the new client is refused. The order of events decides, not a time.
 //!
 //! A listening GET counts from the moment it is accepted. Until its stream is
 //! recorded the session is running, and recording it forgets an earlier cut. A
 //! GET that is dropped or answered with an error before that is a cut only if the
-//! session had a stream: one open, or cut with nothing sent since. A client that
+//! client by then has had a stream that did not come to its own end, whether or
+//! not it has posted since; an open one says so itself. A stream that breaks
+//! with an error was cut. A client that
 //! never listened keeps its session whatever its GET is answered. An old
 //! stream's cut says nothing while another stream of the session is open.
 //!
-//! A new client takes its place before its session is made, and gives it back
-//! if none is made.
+//! A new client takes its place with its `initialize`, before its session is
+//! made, and gives it back if none is made.
 //!
 //! A connection's end is recorded before its socket closes, so whatever the
 //! client does on seeing it closed comes after.
@@ -56,6 +61,10 @@ const FULL: &str = "session capacity exceeded: each of the --max-sessions sessio
 pub(super) struct Sessions {
     manager: Arc<LocalSessionManager>,
     max: NonZeroUsize,
+    /// The most a request's body may be.
+    max_request_bytes: usize,
+    /// The tools that change nothing; a call of any other is a write.
+    read_only: HashSet<String>,
     kept: Mutex<Kept>,
     /// Held to accept a request, and to remove and close a session, so that a
     /// session is never closed under a request just accepted, and one that is
@@ -92,6 +101,11 @@ struct Session {
     cut: Option<u64>,
     /// When its last connection closed.
     left: u64,
+    /// The last listening stream to be over was cut, and none was opened since.
+    lost: bool,
+    /// Writes whose answer the client does not have, each with the id of its
+    /// stream once an event has named it.
+    owed: HashMap<u64, Option<String>>,
     ended: bool,
 }
 
@@ -100,11 +114,17 @@ impl Session {
         self.connections.is_empty() && self.running == 0 && !self.ended
     }
 
+    /// It may give its room for being without a connection.
+    fn idle(&self) -> bool {
+        self.unattended() && self.owed.is_empty()
+    }
+
     /// When its listening stream was cut, if it may be ended for room on that
-    /// account: it has sent nothing since, listens on no other stream and runs
-    /// nothing.
+    /// account: it has sent nothing since, listens on no other stream, runs
+    /// nothing and owes nothing.
     fn cut_since(&self) -> Option<u64> {
-        let quiet = self.listening == 0 && self.running == 0 && !self.ended;
+        let held = self.running > 0 || !self.owed.is_empty();
+        let quiet = self.listening == 0 && !held && !self.ended;
         self.cut.filter(|_| quiet)
     }
 }
@@ -325,10 +345,26 @@ struct Running {
 }
 
 impl Sessions {
-    pub(super) fn new(manager: Arc<LocalSessionManager>, max: NonZeroUsize) -> Arc<Self> {
+    pub(super) fn new(
+        manager: Arc<LocalSessionManager>,
+        max: NonZeroUsize,
+        max_request_bytes: usize,
+    ) -> Arc<Self> {
+        let read_only = super::DefuddleMcpServer::tool_router()
+            .list_all()
+            .into_iter()
+            .filter(|tool| {
+                tool.annotations
+                    .as_ref()
+                    .is_some_and(|annotations| annotations.read_only_hint == Some(true))
+            })
+            .map(|tool| tool.name.into_owned())
+            .collect();
         Arc::new(Self {
             manager,
             max,
+            max_request_bytes,
+            read_only,
             kept: Mutex::default(),
             gate: tokio::sync::Mutex::default(),
         })
@@ -374,6 +410,7 @@ impl Sessions {
                 session.listening -= 1;
                 if session.listening == 0 {
                     session.cut = moment.or(session.cut);
+                    session.lost = *cut;
                 }
             }
         }
@@ -397,7 +434,7 @@ impl Sessions {
         connection: &ClientConnection,
         id: &SessionId,
         runs: bool,
-    ) -> Result<Option<(Running, bool)>, StatusCode> {
+    ) -> Result<Option<Running>, StatusCode> {
         let _gate = self.gate.lock().await;
         let exists = self.exists(id).await;
         let mut held = connection.held();
@@ -420,18 +457,34 @@ impl Sessions {
             held.ids.insert(id.clone());
             session.connections.insert(connection.key());
         }
-        // Read before the cut is forgotten.
-        let had_stream = session.listening > 0 || session.cut.is_some();
-        // The client goes on, whatever became of its stream.
+        // The client goes on, whatever became of its stream. That it was cut
+        // is kept until it listens again.
         session.cut = None;
         session.running += usize::from(runs);
-        Ok(runs.then(|| {
-            let running = Running {
-                sessions: Arc::clone(self),
-                id: id.clone(),
-            };
-            (running, had_stream)
+        Ok(runs.then(|| Running {
+            sessions: Arc::clone(self),
+            id: id.clone(),
         }))
+    }
+
+    /// Whether the message calls a tool that may change something.
+    fn writes(&self, message: &serde_json::Value) -> bool {
+        message["method"] == "tools/call"
+            && message["params"]["name"]
+                .as_str()
+                .is_some_and(|name| !self.read_only.contains(name))
+    }
+
+    /// Owes the client of `id` the answer to a write.
+    fn owe(self: &Arc<Self>, id: &SessionId) -> Option<Outcome> {
+        let mut kept = self.kept();
+        let key = kept.next();
+        kept.sessions.get_mut(id)?.owed.insert(key, None);
+        Some(Outcome {
+            sessions: Arc::clone(self),
+            id: id.clone(),
+            answer: Answer::Write(key),
+        })
     }
 
     /// Records the stream `opening` was waiting for: the session is listening
@@ -455,6 +508,7 @@ impl Sessions {
         };
         session.listening += 1;
         session.cut = None;
+        session.lost = false;
         drop(kept);
         // Handed over: nothing was cut, and the request is over.
         drop(opening.0.take());
@@ -521,7 +575,7 @@ impl Sessions {
         let id = kept
             .sessions
             .iter()
-            .filter(|(_, session)| session.unattended())
+            .filter(|(_, session)| session.idle())
             .min_by_key(|(_, session)| session.left)
             .map(|(id, _)| id.clone())?;
         kept.sessions.remove(&id);
@@ -550,9 +604,7 @@ impl Sessions {
         let spare = kept
             .sessions
             .values()
-            .filter(|session| {
-                session.ended || session.unattended() || session.cut_since().is_some()
-            })
+            .filter(|session| session.ended || session.idle() || session.cut_since().is_some())
             .count();
         let free = self.max.get().saturating_sub(live.len());
         if kept.reserved >= free + spare {
@@ -588,28 +640,86 @@ impl Sessions {
 
 /// A listening GET from the moment it is accepted until its stream is recorded,
 /// running until then. Dropped before that (the client gone, the stream reset,
-/// an error answered) it is a cut, if the session had a stream before, which the
-/// flag beside the request says.
-struct Opening(Option<(Running, bool)>);
+/// an error answered) it is a cut, if the session by then has had a stream that
+/// did not come to its own end and listens on none.
+struct Opening(Option<Running>);
 
 impl Drop for Opening {
     fn drop(&mut self) {
-        let Some((running, had_stream)) = self.0.take() else {
+        let Some(running) = self.0.take() else {
             return;
         };
-        if !had_stream {
-            return;
-        }
         let mut kept = running.sessions.kept();
         let moment = kept.next();
         if let Some(session) = kept.sessions.get_mut(&running.id)
             && session.listening == 0
+            && session.lost
         {
             session.cut = Some(moment);
         }
         drop(kept);
         // `running` ends here, which ends the session if its client has gone.
     }
+}
+
+/// What an answer delivers.
+enum Answer {
+    /// The write owed under this key.
+    Write(u64),
+    /// A resume of the request stream of this id.
+    Resume(String),
+}
+
+/// What the client is owed no longer once it has the whole of an answer.
+struct Outcome {
+    sessions: Arc<Sessions>,
+    id: SessionId,
+    answer: Answer,
+}
+
+impl Outcome {
+    /// Records which stream carries a write's answer, from an event of it.
+    fn name(&self, frame: &[u8]) {
+        let Answer::Write(key) = self.answer else {
+            return;
+        };
+        let Some(stream) = String::from_utf8_lossy(frame)
+            .lines()
+            .filter_map(|line| line.strip_prefix("id:"))
+            .find_map(|event| request_stream(event.trim()).map(str::to_owned))
+        else {
+            return;
+        };
+        let mut kept = self.sessions.kept();
+        if let Some(session) = kept.sessions.get_mut(&self.id)
+            && let Some(named) = session.owed.get_mut(&key)
+        {
+            *named = Some(stream);
+        }
+    }
+
+    fn delivered(&self) {
+        let mut kept = self.sessions.kept();
+        let Some(session) = kept.sessions.get_mut(&self.id) else {
+            return;
+        };
+        match &self.answer {
+            Answer::Write(key) => {
+                session.owed.remove(key);
+            }
+            Answer::Resume(stream) => {
+                session
+                    .owed
+                    .retain(|_, named| named.as_deref() != Some(stream.as_str()));
+            }
+        }
+    }
+}
+
+/// The request stream a `Last-Event-ID` names, if it is not one of the
+/// listening stream.
+fn request_stream(last_event_id: &str) -> Option<&str> {
+    last_event_id.split_once('/').map(|(_, stream)| stream)
 }
 
 /// Held by the body of a listening stream.
@@ -640,7 +750,8 @@ impl HttpBody for ListeningBody {
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         let frame = Pin::new(&mut self.body).poll_frame(context);
-        if matches!(frame, Poll::Ready(None | Some(Err(_)))) {
+        // One that breaks with an error is left to its drop, as a cut.
+        if matches!(frame, Poll::Ready(None)) {
             self.session
                 .connection
                 .stream_over(self.session.stream, false);
@@ -653,7 +764,8 @@ impl HttpBody for ListeningBody {
 /// the connection or dropped.
 struct OwedBody {
     body: Body,
-    _running: Arc<Running>,
+    outcome: Option<Outcome>,
+    _running: Option<Arc<Running>>,
 }
 
 impl HttpBody for OwedBody {
@@ -664,7 +776,19 @@ impl HttpBody for OwedBody {
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
-        Pin::new(&mut self.body).poll_frame(context)
+        let frame = Pin::new(&mut self.body).poll_frame(context);
+        if let Some(outcome) = &self.outcome {
+            match &frame {
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref() {
+                        outcome.name(data);
+                    }
+                }
+                Poll::Ready(None) => outcome.delivered(),
+                _ => {}
+            }
+        }
+        frame
     }
 
     fn is_end_stream(&self) -> bool {
@@ -673,6 +797,17 @@ impl HttpBody for OwedBody {
 
     fn size_hint(&self) -> SizeHint {
         self.body.size_hint()
+    }
+}
+
+impl Drop for OwedBody {
+    fn drop(&mut self) {
+        // A body of known length is not asked for its end.
+        if self.body.is_end_stream()
+            && let Some(outcome) = &self.outcome
+        {
+            outcome.delivered();
+        }
     }
 }
 
@@ -691,6 +826,38 @@ fn session_of(headers: &axum::http::HeaderMap) -> Option<SessionId> {
         .get(SESSION_HEADER)
         .and_then(|value| value.to_str().ok())
         .map(SessionId::from)
+}
+
+/// The whole of a request's body, or the answer that says why it is not had.
+async fn read_body(body: Body, limit: usize) -> Result<Vec<u8>, (StatusCode, String)> {
+    let mut body = std::pin::pin!(body);
+    let mut read = Vec::new();
+    while let Some(frame) = std::future::poll_fn(|context| body.as_mut().poll_frame(context)).await
+    {
+        let frame = frame.map_err(|error| {
+            let why = format!("Failed to read request body: {error}");
+            (StatusCode::INTERNAL_SERVER_ERROR, why)
+        })?;
+        if let Ok(data) = frame.into_data() {
+            if data.len() > limit.saturating_sub(read.len()) {
+                let why = format!("Payload Too Large: request body exceeds {limit} bytes");
+                return Err((StatusCode::PAYLOAD_TOO_LARGE, why));
+            }
+            read.extend_from_slice(&data);
+        }
+    }
+    Ok(read)
+}
+
+/// A POST with its body read, and the message it holds; null if it holds none.
+async fn message_of(
+    request: Request,
+    limit: usize,
+) -> Result<(Request, serde_json::Value), (StatusCode, String)> {
+    let (parts, body) = request.into_parts();
+    let read = read_body(body, limit).await?;
+    let message = serde_json::from_slice(&read).unwrap_or_default();
+    Ok((Request::from_parts(parts, Body::from(read)), message))
 }
 
 /// Records what each request says about its session and its connection.
@@ -722,14 +889,21 @@ async fn named(
     next: Next,
 ) -> Response {
     let method = request.method().clone();
+    let resumed = match request
+        .headers()
+        .get("last-event-id")
+        .map(|value| value.to_str())
+    {
+        None => None,
+        Some(Ok(event)) => request_stream(event).map(str::to_owned),
+        Some(Err(_)) => {
+            let why = "last-event-id is not visible ASCII text";
+            return (StatusCode::BAD_REQUEST, why).into_response();
+        }
+    };
     // A stream opened afresh is the listening one. So is a resumed one whose
     // last event's ID names no request.
-    let listens = method == Method::GET
-        && request
-            .headers()
-            .get("last-event-id")
-            .and_then(|value| value.to_str().ok())
-            .is_none_or(|event| !event.contains('/'));
+    let listens = method == Method::GET && resumed.is_none();
     // An answer, to a POST or on a resumed stream, is owed until its body ends.
     // A listening GET is running until its stream is recorded.
     let runs = method == Method::POST || method == Method::GET;
@@ -740,30 +914,53 @@ async fn named(
     let (running, opening) = if listens {
         (None, Some(Opening(accepted)))
     } else {
-        (accepted.map(|(running, _)| Arc::new(running)), None)
+        (accepted.map(Arc::new), None)
     };
+    let mut outcome = None;
     if let Some(running) = &running
         && method == Method::POST
     {
+        let (read, message) = match message_of(request, sessions.max_request_bytes).await {
+            Ok(read) => read,
+            Err(refusal) => return refusal.into_response(),
+        };
+        request = read;
+        if sessions.writes(&message) {
+            // Owed before it runs: a client that goes now never has its answer.
+            outcome = sessions.owe(&id);
+        }
         request.extensions_mut().insert(Arc::clone(running));
     }
     let response = next.run(request).await;
+    // A refused call ran nothing.
+    if response.status().is_client_error()
+        && let Some(refused) = outcome.take()
+    {
+        refused.delivered();
+    }
     if response.status().is_success() {
         if method == Method::DELETE {
             sessions.deleted(&id).await;
         } else if let Some(opening) = opening {
             return sessions.listen(&connection, &id, response, opening);
+        } else if method == Method::GET {
+            outcome = resumed.map(|stream| Outcome {
+                sessions: Arc::clone(&sessions),
+                id: id.clone(),
+                answer: Answer::Resume(stream),
+            });
         }
     }
-    match running {
-        Some(running) => response.map(|body| {
-            Body::new(OwedBody {
-                body,
-                _running: running,
-            })
-        }),
-        None => response,
+    if running.is_none() && outcome.is_none() {
+        return response;
     }
+    response.map(|body| {
+        Body::new(OwedBody {
+            body,
+            outcome,
+            _running: running,
+        })
+    })
 }
 
 /// A request that names no session, and may open one.
@@ -776,14 +973,22 @@ async fn opening(
     request: Request,
     next: Next,
 ) -> Response {
-    // Only a POST makes a session.
-    let place = if request.method() == Method::POST {
-        let Some(place) = sessions.claim().await else {
-            return (StatusCode::SERVICE_UNAVAILABLE, FULL).into_response();
+    // Only an `initialize` makes a session.
+    let mut place = None;
+    let request = if request.method() == Method::POST {
+        let (request, message) = match message_of(request, sessions.max_request_bytes).await {
+            Ok(read) => read,
+            Err(refusal) => return refusal.into_response(),
         };
-        Some(place)
+        if message["method"] == "initialize" {
+            let Some(claimed) = sessions.claim().await else {
+                return (StatusCode::SERVICE_UNAVAILABLE, FULL).into_response();
+            };
+            place = Some(claimed);
+        }
+        request
     } else {
-        None
+        request
     };
     let task = tokio::spawn(async move {
         // Given back when the task ends, however it ends.

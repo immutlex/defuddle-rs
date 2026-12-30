@@ -9,8 +9,10 @@ use rmcp::transport::streamable_http_server::session::SessionManager;
 use super::super::session_manager;
 use super::{ClientConnection, Sessions};
 
+const LIMIT: usize = 4_194_304;
+
 fn sessions() -> Arc<Sessions> {
-    Sessions::new(session_manager(), NonZeroUsize::MIN)
+    Sessions::new(session_manager(), NonZeroUsize::MIN, LIMIT)
 }
 
 #[tokio::test]
@@ -100,6 +102,7 @@ mod served {
 
     use super::super::super::{DefuddleMcpServer, session_manager};
     use super::super::{ClientConnection, ClientListener, Sessions, hold_sessions};
+    use super::LIMIT;
 
     const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#;
     const FETCH: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fetch_url_markdown","arguments":{"url":"https://approved.example/article"}}}"#;
@@ -166,7 +169,9 @@ mod served {
         }
     }
 
-    /// A GET the handler is holding: the test decides its status and, for a
+    const SAVE: &str = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fetch_and_save_markdown","arguments":{"url":"https://approved.example/article","output_path":"a.md"}}}"#;
+
+    /// A GET, or a POST marked `x-held`, that the handler is holding: the test decides its status and, for a
     /// stream, when it ends.
     struct Get {
         status: oneshot::Sender<StatusCode>,
@@ -174,7 +179,8 @@ mod served {
     }
 
     /// One session of a server that keeps at most one, behind the real layer
-    /// and listener. POSTs are answered at once; each GET waits for the test.
+    /// and listener. POSTs are answered at once; each GET, and each POST
+    /// marked `x-held`, waits for the test.
     struct Held {
         manager: Arc<LocalSessionManager>,
         sessions: Arc<Sessions>,
@@ -194,12 +200,13 @@ mod served {
     impl Held {
         async fn start() -> Self {
             let manager = session_manager();
-            let sessions = Sessions::new(Arc::clone(&manager), NonZeroUsize::MIN);
+            let sessions = Sessions::new(Arc::clone(&manager), NonZeroUsize::MIN, LIMIT);
             let (arrive, arrived) = mpsc::unbounded_channel::<Get>();
             let handler = move |request: Request| {
                 let arrive = arrive.clone();
                 async move {
-                    if request.method() == Method::POST {
+                    let held = request.headers().contains_key("x-held");
+                    if request.method() == Method::POST && !held {
                         return StatusCode::OK.into_response();
                     }
                     let (status, decided) = oneshot::channel();
@@ -208,10 +215,10 @@ mod served {
                         .send(Get { status, end })
                         .unwrap_or_else(|_| panic!("the test is waiting"));
                     let status = decided.await.expect("the test decides");
-                    if !status.is_success() {
+                    if !status.is_success() && !held {
                         return status.into_response();
                     }
-                    Response::new(Body::new(Later(Some(ended))))
+                    (status, Body::new(Later(Some(ended)))).into_response()
                 }
             };
             let router = Router::new()
@@ -241,6 +248,13 @@ mod served {
         async fn send(&self, method: &str) -> BufReader<TcpStream> {
             let session = format!("Mcp-Session-Id: {}\r\n", self.id);
             send(self.address, method, &session, "").await
+        }
+
+        /// A tool call that writes, held by the handler, and its client.
+        async fn save(&mut self) -> (BufReader<TcpStream>, Get) {
+            let marked = format!("Mcp-Session-Id: {}\r\nx-held: 1\r\n", self.id);
+            let client = send(self.address, "POST", &marked, SAVE).await;
+            (client, self.arrived.recv().await.unwrap())
         }
 
         /// A request whose answer's status is `status`, on a connection that
@@ -292,7 +306,7 @@ mod served {
         tokio::task::JoinHandle<()>,
     ) {
         let manager = session_manager();
-        let sessions = Sessions::new(Arc::clone(&manager), NonZeroUsize::MIN);
+        let sessions = Sessions::new(Arc::clone(&manager), NonZeroUsize::MIN, LIMIT);
         let (arrive, arrived) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
         let workers = Arc::new(std::sync::Mutex::new(Vec::new()));
         let handler = move |request: Request| {
@@ -335,10 +349,10 @@ mod served {
     #[tokio::test]
     async fn a_newcomer_has_its_place_before_its_session_is_made() {
         let (address, mut arrived, server) = one_place().await;
-        let mut first = send(address, "POST", "x-newcomer: hold\r\n", "").await;
+        let mut first = send(address, "POST", "x-newcomer: hold\r\n", INITIALIZE).await;
         let release = arrived.recv().await.unwrap();
 
-        let mut second = send(address, "POST", "", "").await;
+        let mut second = send(address, "POST", "", INITIALIZE).await;
         expect(&mut second, 503).await;
 
         release.send(()).unwrap();
@@ -349,11 +363,11 @@ mod served {
     #[tokio::test]
     async fn a_newcomer_that_makes_no_session_gives_its_place_back() {
         let (address, _arrived, server) = one_place().await;
-        let mut panicked = send(address, "POST", "x-newcomer: panic\r\n", "").await;
+        let mut panicked = send(address, "POST", "x-newcomer: panic\r\n", INITIALIZE).await;
         expect(&mut panicked, 500).await;
-        let mut none = send(address, "POST", "x-newcomer: none\r\n", "").await;
+        let mut none = send(address, "POST", "x-newcomer: none\r\n", INITIALIZE).await;
         expect(&mut none, 200).await;
-        let mut next = send(address, "POST", "", "").await;
+        let mut next = send(address, "POST", "", INITIALIZE).await;
         let head = expect(&mut next, 200).await;
         assert!(head.contains("mcp-session-id"), "{head}");
         server.abort();
@@ -454,12 +468,121 @@ mod served {
         held.post(200).await;
     }
 
+    /// Without the owed outcome the newcomer is given the room.
+    #[tokio::test]
+    async fn a_write_whose_answer_never_reached_the_client_keeps_its_session() {
+        let mut held = Held::start().await;
+        let (client, mut call) = held.save().await;
+        leave(client).await;
+        // The server has given the request up.
+        call.status.closed().await;
+
+        assert!(
+            !held.admits_another().await,
+            "an owed write was passed over"
+        );
+        assert!(held.manager.has_session(&held.id).await.unwrap());
+    }
+
+    /// Without the release on a 4xx the write stays owed and there is no room.
+    #[tokio::test]
+    async fn a_refused_write_owes_nothing() {
+        let mut held = Held::start().await;
+        let (mut client, call) = held.save().await;
+        call.status.send(StatusCode::NOT_ACCEPTABLE).unwrap();
+        expect(&mut client, 406).await;
+        leave(client).await;
+
+        assert!(held.admits_another().await, "a refused write was owed");
+    }
+
+    /// Without the memory of the cut stream the POST makes the refused GET
+    /// count for nothing, and there is no room.
+    #[tokio::test]
+    async fn a_reconnect_refused_after_a_post_is_a_cut() {
+        let mut held = Held::start().await;
+        let _proxy = held.post(200).await;
+        let (stream, _end) = held.listen().await;
+        leave(stream).await;
+        let _posted = held.post(200).await;
+        let mut reconnect = held.send("GET").await;
+        let get = held.arrived.recv().await.unwrap();
+        get.status.send(StatusCode::INTERNAL_SERVER_ERROR).unwrap();
+        expect(&mut reconnect, 500).await;
+
+        assert!(held.admits_another().await, "the cut session made no room");
+        assert!(!held.manager.has_session(&held.id).await.unwrap());
+    }
+
+    /// Judged from the state it arrived in, the refused GET marks the session
+    /// cut and the newcomer takes it.
+    #[tokio::test]
+    async fn a_reconnect_refused_after_the_stream_ended_is_not_a_cut() {
+        let mut held = Held::start().await;
+        let _proxy = held.post(200).await;
+        let (mut first, end) = held.listen().await;
+        let mut second = held.send("GET").await;
+        let get = held.arrived.recv().await.unwrap();
+        end.send("done").unwrap();
+        read_to_last_chunk(&mut first).await;
+        get.status.send(StatusCode::INTERNAL_SERVER_ERROR).unwrap();
+        expect(&mut second, 500).await;
+
+        assert!(!held.admits_another().await, "an ended stream was a cut");
+        assert!(held.manager.has_session(&held.id).await.unwrap());
+    }
+
+    /// Counted as ended, the broken stream leaves no room.
+    #[tokio::test]
+    async fn a_stream_that_breaks_was_cut() {
+        let mut held = Held::start().await;
+        let _proxy = held.post(200).await;
+        let (mut stream, end) = held.listen().await;
+        // The body of the stream fails.
+        drop(end);
+        // A reset ends it as well as a close does.
+        let _ = stream.read_to_end(&mut Vec::new()).await;
+
+        assert!(held.admits_another().await, "the cut session made no room");
+        assert!(!held.manager.has_session(&held.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_last_event_id_that_is_not_text_is_refused() {
+        let mut held = Held::start().await;
+        let mut socket = BufReader::new(TcpStream::connect(held.address).await.unwrap());
+        let mut request = format!(
+            "GET /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {}\r\nLast-Event-ID: ",
+            held.id
+        )
+        .into_bytes();
+        request.extend_from_slice(b"\xff\r\n\r\n");
+        socket.write_all(&request).await.unwrap();
+
+        tokio::select! {
+            _ = held.arrived.recv() => panic!("the request reached the server"),
+            _ = expect(&mut socket, 400) => {}
+        }
+    }
+
+    /// A POST that is no `initialize` takes no place from a newcomer.
+    #[tokio::test]
+    async fn a_post_that_is_no_initialize_takes_no_place() {
+        let (address, mut arrived, server) = one_place().await;
+        let _stray = send(address, "POST", "x-newcomer: hold\r\n", "{}").await;
+        let _release = arrived.recv().await.unwrap();
+
+        let mut newcomer = send(address, "POST", "", INITIALIZE).await;
+        expect(&mut newcomer, 200).await;
+        server.abort();
+    }
+
     /// The handler has returned and the body of its answer is still open, then
     /// the client's stream is cut. A proxy holds the connection open.
     #[tokio::test]
     async fn a_cut_session_that_is_owed_an_answer_makes_no_room() {
         let manager = session_manager();
-        let sessions = Sessions::new(Arc::clone(&manager), NonZeroUsize::MIN);
+        let sessions = Sessions::new(Arc::clone(&manager), NonZeroUsize::MIN, LIMIT);
         let (arrive, mut arrived) = mpsc::unbounded_channel();
         let handler = move |_: Request| {
             let (answer, answered) = oneshot::channel();
@@ -519,7 +642,7 @@ mod served {
         let broker_path = directory.path().join("broker.sock");
         let broker = tokio::net::UnixListener::bind(&broker_path).unwrap();
         let manager = session_manager();
-        let sessions = Sessions::new(Arc::clone(&manager), NonZeroUsize::MIN);
+        let sessions = Sessions::new(Arc::clone(&manager), NonZeroUsize::MIN, LIMIT);
         let service = StreamableHttpService::new(
             move || {
                 Ok(DefuddleMcpServer::with_workspace_and_broker(
