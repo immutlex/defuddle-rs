@@ -1,8 +1,8 @@
 //! What each write came to, for a client that never had its answer.
 //!
 //! An outcome is held in memory under the session that made the call and the
-//! call's own JSON-RPC id. When `kept` are held, the oldest of the session that
-//! has the most makes room. This store logs nothing, and a restart keeps none.
+//! call's own JSON-RPC id. When more than `kept` are held, a refused call's makes
+//! way first, then the oldest of the session that has the most. This store logs nothing, and a restart keeps none.
 //! It is read with `POST <path>/outcome`, which like the MCP endpoint asks for
 //! no sign-in: the session's ID is what only its client knows. A read of a call
 //! that still runs is answered when the call ends.
@@ -97,24 +97,34 @@ impl Table {
             .find(|call| call.running && call.id == *id)
     }
 
-    /// Drop the oldest outcome of the session that has the most, until no more
-    /// than `kept` are held: no session pushes out another's while it has more.
+    /// Drop outcomes until no more than `kept` are held: a refused call's before
+    /// an ended one's, then from the session that has the most, its oldest first.
     fn make_room(&mut self, kept: usize) {
-        loop {
-            let mut held: HashMap<&str, usize> = HashMap::new();
-            let over = self.0.iter().enumerate().filter(|(_, call)| !call.running);
-            for (_, call) in over.clone() {
-                *held.entry(&call.id.session).or_default() += 1;
-            }
-            if held.values().sum::<usize>() <= kept {
-                return;
-            }
-            let Some((at, _)) =
-                over.max_by_key(|(at, call)| (held[call.id.session.as_str()], Reverse(*at)))
+        let ended = self.0.iter().filter(|call| !call.running).count();
+        if ended <= kept {
+            return;
+        }
+        let mut held: HashMap<String, usize> = HashMap::new();
+        for call in self.0.iter().filter(|call| !call.running) {
+            *held.entry(call.id.session.clone()).or_default() += 1;
+        }
+        for _ in kept..ended {
+            let Some((at, _)) = self
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, call)| !call.running)
+                .max_by_key(|(at, call)| {
+                    let refused = matches!(call.came, Some(Came::Refused));
+                    (refused, held[call.id.session.as_str()], Reverse(*at))
+                })
             else {
                 return;
             };
-            self.0.remove(at);
+            let gone = self.0.remove(at);
+            if let Some(count) = held.get_mut(&gone.id.session) {
+                *count -= 1;
+            }
         }
     }
 }
@@ -291,29 +301,25 @@ pub(crate) struct Allowed {
     pub(crate) origins: Vec<String>,
 }
 
-/// The scheme, host and port of an origin.
+/// The scheme, host and port of an origin, read as rmcp reads it: a port left
+/// out stays left out.
 fn origin_parts(text: &str) -> Option<(String, String, Option<u16>)> {
-    let uri = text.parse::<Uri>().ok()?;
+    let uri = text.trim().parse::<Uri>().ok()?;
     let scheme = uri.scheme_str()?.to_ascii_lowercase();
-    let port = uri.port_u16().or(match scheme.as_str() {
-        "http" => Some(80),
-        "https" => Some(443),
-        _ => None,
-    });
     let host = uri.host()?.to_ascii_lowercase();
-    Some((scheme, host, port))
+    Some((scheme, host, uri.port_u16()))
 }
 
-/// Whether `allowed`, whose port may be `*`, names `origin`.
+/// Whether `allowed` names `origin`; one that names no port takes any.
 fn origin_is(origin: &str, allowed: &str) -> bool {
-    if let Some(any_port) = allowed.strip_suffix(":*") {
-        return origin_parts(origin)
-            .zip(origin_parts(any_port))
-            .is_some_and(|(origin, allowed)| origin.0 == allowed.0 && origin.1 == allowed.1);
-    }
+    let null = |text: &str| text.trim().eq_ignore_ascii_case("null");
     match origin_parts(origin) {
-        Some(parts) => origin_parts(allowed) == Some(parts),
-        None => origin == "null" && allowed == "null",
+        Some((scheme, host, port)) => origin_parts(allowed).is_some_and(|allowed| {
+            allowed.0 == scheme
+                && allowed.1 == host
+                && allowed.2.is_none_or(|named| port == Some(named))
+        }),
+        None => null(origin) && null(allowed),
     }
 }
 
@@ -397,8 +403,6 @@ pub(crate) async fn read(
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
-
     use super::*;
 
     /// No tool of this server can be made to panic from outside, so a task

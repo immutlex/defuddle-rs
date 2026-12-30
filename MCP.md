@@ -140,8 +140,9 @@ marked read-only, under a string or number id) reads it with
 `Content-Type: application/json` and the body
 `{"sessionId": "<Mcp-Session-Id>", "requestId": <the call's JSON-RPC id>}`.
 Like the MCP endpoint it asks for no sign-in: the session ID is what only its
-client knows. It takes the `Host` names of the MCP endpoint, its `Origin` names
-where the server sets any, and its body limit. It works after the session has
+client knows. It is checked as the MCP endpoint is: the `Host` names, the
+`Origin` names where the server sets any (one that names no port takes any port),
+and the body limit; its `Content-Type` is checked too. It works after the session has
 ended, and a read of a write that still runs is answered when the write ends.
 
 | Status | Meaning |
@@ -160,8 +161,9 @@ a call runs, a second one under its id is refused with `409`; a request id longe
 than `kept_outcome_bytes` is refused with `400`. Neither reaches a tool.
 
 Outcomes are held in memory; the store that keeps them logs nothing. At most
-`kept_outcomes` (`--kept-outcomes`) are kept; then the oldest outcome of the
-session that holds the most makes way. An answer is kept up to
+`kept_outcomes` (`--kept-outcomes`) are kept; then a refused write's makes way
+before an ended one's, and after that the oldest outcome of the session that
+holds the most. An answer is kept up to
 `kept_outcome_bytes` (`--kept-outcome-bytes`). After a restart none is kept. A
 stateless server keeps none.
 
