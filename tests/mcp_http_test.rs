@@ -25,10 +25,6 @@ async fn streamable_http_server_lists_defuddle_tools() -> Result<(), Box<dyn Err
             max_body_bytes: std::num::NonZeroUsize::new(4_194_304).unwrap(),
             max_redirects: std::num::NonZeroUsize::new(5).unwrap(),
         },
-        defuddle_rs::mcp::OutcomeLimits {
-            kept_outcomes: std::num::NonZeroUsize::MIN,
-            kept_outcome_bytes: std::num::NonZeroUsize::MIN,
-        },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -910,7 +906,7 @@ async fn outcome(path: &std::path::Path, session: &str) -> (String, String) {
     let mut socket = connect(path).await;
     let body = format!(r#"{{"sessionId":"{session}","requestId":4}}"#);
     let request = format!(
-        "POST /mcp/outcome HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /mcp/outcome HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len(),
     );
     socket.write_all(request.as_bytes()).await.unwrap();
@@ -997,4 +993,265 @@ async fn a_full_store_drops_the_outcome_kept_longest_and_keeps_no_large_answer()
         told.contains("does not say that nothing was written"),
         "{told:?}"
     );
+}
+
+/// A save by request `request`, a JSON value.
+#[cfg(unix)]
+fn save(request: &str) -> String {
+    SAVE.replacen(r#""id":4"#, &format!(r#""id":{request}"#), 1)
+}
+
+/// The broker's end of the next fetch. A server that exits instead fails the
+/// test rather than leaving it waiting.
+#[cfg(unix)]
+async fn next_fetch(
+    broker: &tokio::net::UnixListener,
+    child: &mut tokio::process::Child,
+) -> tokio::net::UnixStream {
+    tokio::select! {
+        fetch = broker.accept() => fetch.unwrap().0,
+        status = child.wait() => panic!("defuddle-mcp exited: {status:?}"),
+    }
+}
+
+/// Answers the fetch on `fetch` with a page, so that its save succeeds.
+#[cfg(unix)]
+async fn serve_page(mut fetch: tokio::net::UnixStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    assert_ne!(fetch.read(&mut [0; 8192]).await.unwrap(), 0);
+    let page = "<html><head><title>T</title></head><body><article><p>words of the page</p></article></body></html>";
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{page}",
+        page.len(),
+    );
+    fetch.write_all(answer.as_bytes()).await.unwrap();
+}
+
+/// Sends a read of request `request` of `session` under `host`.
+#[cfg(unix)]
+async fn ask(
+    path: &std::path::Path,
+    host: &str,
+    session: &str,
+    request: &str,
+) -> tokio::io::BufReader<tokio::net::UnixStream> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut socket = connect(path).await;
+    let body = format!(r#"{{"sessionId":"{session}","requestId":{request}}}"#);
+    let asked = format!(
+        "POST /mcp/outcome HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len(),
+    );
+    socket.write_all(asked.as_bytes()).await.unwrap();
+    socket
+}
+
+#[cfg(unix)]
+async fn answer_on(socket: &mut tokio::io::BufReader<tokio::net::UnixStream>) -> (String, String) {
+    let head = read_head(socket).await;
+    let told = read_body(socket, &head).await;
+    (head, told)
+}
+
+#[cfg(unix)]
+async fn outcome_of(path: &std::path::Path, session: &str, request: &str) -> (String, String) {
+    answer_on(&mut ask(path, "localhost", session, request).await).await
+}
+
+/// A sessionful server that fetches through a broker the test holds.
+#[cfg(unix)]
+struct Saving {
+    child: tokio::process::Child,
+    path: std::path::PathBuf,
+    broker: tokio::net::UnixListener,
+    session: String,
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+}
+
+#[cfg(unix)]
+async fn saving(arguments: &[&str]) -> Saving {
+    let workspace = tempfile::tempdir().unwrap();
+    let socket = workspace.path().join("broker.sock");
+    let broker = tokio::net::UnixListener::bind(&socket).unwrap();
+    let root = workspace.path().to_str().unwrap().to_owned();
+    let mut all = vec!["--max-sessions", "8", "--workspace-root", &root];
+    all.extend_from_slice(arguments);
+    let (child, path, dir) = sessionful_server(&all, Some(&socket));
+    let session = initialize(&path).await;
+    Saving {
+        child,
+        path,
+        broker,
+        session,
+        _dirs: (workspace, dir),
+    }
+}
+
+/// Runs the save `request` of `session` to success, its client present.
+#[cfg(unix)]
+async fn saved(server: &mut Saving, session: &str, request: &str) {
+    let mut client = connect(&server.path).await;
+    send(&mut client, "POST", Some(session), true, &save(request)).await;
+    serve_page(next_fetch(&server.broker, &mut server.child).await).await;
+    let (head, body) = answer_on(&mut client).await;
+    assert!(body.contains("Saved "), "{head:?} {body:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_successful_write_is_read_back() {
+    let mut server = saving(&[]).await;
+    let session = server.session.clone();
+    saved(&mut server, &session, "4").await;
+
+    let (head, told) = outcome_of(&server.path, &session, "4").await;
+
+    assert!(head.starts_with("HTTP/1.1 200"), "{head:?} {told:?}");
+    assert!(
+        told.starts_with(r#"{"state":"ended","error":false,"answer":"#),
+        "{told:?}"
+    );
+    assert!(told.contains("Saved "), "{told:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_read_of_a_running_write_is_answered_when_it_ends_and_its_id_is_not_taken_again() {
+    let mut server = saving(&[]).await;
+    let mut client = connect(&server.path).await;
+    send(&mut client, "POST", Some(&server.session), true, SAVE).await;
+    let fetch = next_fetch(&server.broker, &mut server.child).await;
+
+    let mut second = connect(&server.path).await;
+    send(&mut second, "POST", Some(&server.session), true, SAVE).await;
+    let head = read_head(&mut second).await;
+    assert!(head.starts_with("HTTP/1.1 409"), "{head:?}");
+
+    let mut read = ask(&server.path, "localhost", &server.session, "4").await;
+    serve_page(fetch).await;
+
+    let (head, told) = answer_on(&mut read).await;
+    assert!(
+        told.starts_with(r#"{"state":"ended","error":false,"#),
+        "{head:?} {told:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cancelled_write_is_kept_as_ended_with_an_error() {
+    let mut server = saving(&[]).await;
+    let mut client = connect(&server.path).await;
+    send(&mut client, "POST", Some(&server.session), false, SAVE).await;
+    // Held: the fetch ends because the call is cancelled.
+    let _fetch = next_fetch(&server.broker, &mut server.child).await;
+    let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}}"#;
+    let (head, body) = exchange(
+        &mut connect(&server.path).await,
+        Some(&server.session),
+        true,
+        cancel,
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head:?} {body:?}");
+
+    let (head, told) = outcome_of(&server.path, &server.session, "4").await;
+
+    assert!(
+        told.starts_with(r#"{"state":"ended","error":true,"#),
+        "{head:?} {told:?}"
+    );
+    assert!(told.contains("request cancelled"), "{told:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refused_write_is_told_as_refused_and_not_as_the_older_one() {
+    use tokio::io::AsyncWriteExt;
+
+    let mut server = saving(&[]).await;
+    let session = server.session.clone();
+    saved(&mut server, &session, "4").await;
+    let mut socket = connect(&server.path).await;
+    // No Accept: the MCP service refuses it before any tool.
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nMcp-Session-Id: {session}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{SAVE}",
+        SAVE.len(),
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let head = read_head(&mut socket).await;
+    assert!(head.starts_with("HTTP/1.1 406"), "{head:?}");
+
+    let (head, told) = outcome_of(&server.path, &session, "4").await;
+
+    assert!(head.starts_with("HTTP/1.1 200"), "{head:?} {told:?}");
+    assert!(told.contains(r#""state":"refused""#), "{told:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_name_the_server_does_not_list_is_not_kept() {
+    let server = saving(&[]).await;
+    let call = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}"#;
+    exchange(
+        &mut connect(&server.path).await,
+        Some(&server.session),
+        true,
+        call,
+    )
+    .await;
+
+    let (head, told) = outcome_of(&server.path, &server.session, "4").await;
+
+    assert!(head.starts_with("HTTP/1.1 404"), "{head:?} {told:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_request_id_longer_than_an_outcome_is_refused() {
+    let server = saving(&["--kept-outcome-bytes", "8"]).await;
+    let mut client = connect(&server.path).await;
+    send(
+        &mut client,
+        "POST",
+        Some(&server.session),
+        true,
+        &save(r#""a-long-request-id""#),
+    )
+    .await;
+
+    let head = read_head(&mut client).await;
+
+    assert!(head.starts_with("HTTP/1.1 400"), "{head:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_outcome_is_not_read_under_another_host_name() {
+    let server = saving(&[]).await;
+
+    let (head, told) =
+        answer_on(&mut ask(&server.path, "attacker.example", &server.session, "4").await).await;
+
+    assert!(head.starts_with("HTTP/1.1 403"), "{head:?} {told:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_full_store_takes_from_the_session_that_holds_the_most() {
+    let mut server = saving(&["--kept-outcomes", "2"]).await;
+    let busy = server.session.clone();
+    let quiet = initialize(&server.path).await;
+    saved(&mut server, &quiet, "4").await;
+    saved(&mut server, &busy, "4").await;
+    saved(&mut server, &busy, "5").await;
+
+    let (head, _) = outcome_of(&server.path, &quiet, "4").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
+    let (head, _) = outcome_of(&server.path, &busy, "4").await;
+    assert!(head.starts_with("HTTP/1.1 404"), "{head:?}");
+    let (head, _) = outcome_of(&server.path, &busy, "5").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
 }
