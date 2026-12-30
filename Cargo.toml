@@ -26,7 +26,7 @@ schemars = "1.2.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 reqwest = { version = "*", default-features = false, features = ["json", "native-tls", "rustls-tls-native-roots", "rustls-tls-webpki-roots"], optional = true }
-tokio = { version = "1", features = ["rt", "macros", "fs", "net", "io-util"] }
+tokio = { version = "1", features = ["rt", "macros", "fs", "net", "io-util", "sync"] }
 tokio-util = "0.7"
 rmcp = { version = "*", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 axum = { version = "0.8", features = ["http1", "tokio"], default-features = false }

@@ -89,9 +89,16 @@ http://127.0.0.1:8080/mcp
 
 ### Session lifetime
 
-No duration ends a session or a request. A session ends when the last
-connection that carried it ends, or on `DELETE`. A client that closes every
-connection between requests gets `404 Not Found` and initializes again.
+No duration ends a session or a request. A session ends:
+
+- on the client's `DELETE`;
+- when its last connection closes, if the client had opened the event stream
+  (`GET`). A client that only posts keeps its session between connections;
+- to make room. At most `--max-sessions` (default 128) are kept. A new client
+  then ends the session that has been without a connection the longest, and is
+  refused with `503` if every session has a connection or a running request.
+
+An ended session answers `404 Not Found`, and the client initializes again.
 
 ## Notes
 

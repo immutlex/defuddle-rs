@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -185,14 +186,18 @@ impl DefuddleMcpServer {
 
     /// The streamable HTTP server mounted at `path`, ending each session with
     /// the last connection that carries it.
+    ///
+    /// At most `max_sessions` are kept. A new client then ends the session that
+    /// has been without a connection the longest, or is refused.
     #[must_use]
     pub fn streamable_http_router(
         path: &str,
         config: StreamableHttpServerConfig,
         workspace_root: Option<PathBuf>,
+        max_sessions: NonZeroUsize,
     ) -> Router {
         let manager = session_manager();
-        let sessions = connection::Sessions::new(Arc::clone(&manager));
+        let sessions = connection::Sessions::new(Arc::clone(&manager), max_sessions);
         let workspace_root = workspace_root
             .or_else(|| std::env::var_os("DEFUDDLE_WORKSPACE_ROOT").map(PathBuf::from));
         Router::new()

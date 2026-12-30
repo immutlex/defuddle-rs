@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use defuddle_rs::mcp::{ClientConnection, DefuddleMcpServer};
@@ -9,6 +10,7 @@ use rmcp::{
 
 const DEFAULT_BIND: &str = "127.0.0.1:8080";
 const DEFAULT_PATH: &str = "/mcp";
+const DEFAULT_MAX_SESSIONS: NonZeroUsize = NonZeroUsize::new(128).unwrap();
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -45,8 +47,13 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(!options.stateless)
         .with_json_response(options.json_response);
-    let service = DefuddleMcpServer::streamable_http_router(&path, config, options.workspace_root)
-        .into_make_service_with_connect_info::<ClientConnection>();
+    let service = DefuddleMcpServer::streamable_http_router(
+        &path,
+        config,
+        options.workspace_root,
+        options.max_sessions,
+    )
+    .into_make_service_with_connect_info::<ClientConnection>();
     if options.listen_stdin {
         #[cfg(unix)]
         {
@@ -126,6 +133,7 @@ struct HttpOptions {
     workspace_root: Option<PathBuf>,
     stateless: bool,
     json_response: bool,
+    max_sessions: NonZeroUsize,
 }
 
 impl Default for HttpOptions {
@@ -137,6 +145,7 @@ impl Default for HttpOptions {
             workspace_root: None,
             stateless: false,
             json_response: false,
+            max_sessions: DEFAULT_MAX_SESSIONS,
         }
     }
 }
@@ -153,6 +162,11 @@ impl HttpOptions {
                 "--workspace-root" => {
                     options.workspace_root =
                         Some(PathBuf::from(expect_value(&mut args, "--workspace-root")?))
+                }
+                "--max-sessions" => {
+                    options.max_sessions = expect_value(&mut args, "--max-sessions")?
+                        .parse()
+                        .map_err(|error| format!("--max-sessions: {error}"))?
                 }
                 "--stateless" => options.stateless = true,
                 "--json-response" => options.json_response = true,
@@ -221,9 +235,9 @@ fn normalize_path(path: &str) -> String {
 fn print_help() {
     eprintln!(
         "defuddle-mcp\n\n\
-Usage:\n  defuddle-mcp [stdio]\n  defuddle-mcp http [--bind ADDR | --listen-stdin] [--path PATH] [--stateless --json-response]\n\n\
+Usage:\n  defuddle-mcp [stdio]\n  defuddle-mcp http [--bind ADDR | --listen-stdin] [--path PATH] [--stateless --json-response] [--max-sessions N]\n\n\
 Modes:\n  stdio   Run the MCP server over stdio (default)\n  http    Run the MCP server over streamable HTTP\n\n\
 Options:\n  --workspace-root DIR  Confine fetch_and_save_markdown and search_saved below this directory\n\n\
-HTTP options:\n  --bind ADDR         Listen address (default: {DEFAULT_BIND})\n  --listen-stdin      Serve an inherited Unix listening socket on stdin\n  --path PATH         HTTP mount path (default: {DEFAULT_PATH})\n  --stateless         Disable sessionful HTTP mode\n  --json-response     Return application/json in stateless mode\n"
+HTTP options:\n  --bind ADDR         Listen address (default: {DEFAULT_BIND})\n  --listen-stdin      Serve an inherited Unix listening socket on stdin\n  --path PATH         HTTP mount path (default: {DEFAULT_PATH})\n  --stateless         Disable sessionful HTTP mode\n  --json-response     Return application/json in stateless mode\n  --max-sessions N    Sessions kept at once (default: {DEFAULT_MAX_SESSIONS})\n"
     );
 }

@@ -14,3 +14,16 @@
   it ends, and lasts while one does.
 - WHY: the five-minute idle limit and the sixty-second initialize limit are
   gone, so the connection is what says a client is still there.
+
+## Session lifetime
+
+- OLD: `a_session_ends_when_its_last_connection_ends` required `404` for a
+  client that initialized and then posted on separate connections.
+- NEW: `a_client_that_only_posts_on_separate_connections_keeps_its_session`
+  requires `202` and `200`; a session ends with its last connection only when
+  its client opened the event stream.
+- WHY: a client that sends `Connection: close` lost its session between two
+  requests.
+- OLD: `a_session_lasts_while_one_of_its_connections_does` posted only.
+- NEW: `a_listening_session_lasts_while_one_of_its_connections_does` opens and
+  closes an event stream while another connection stays.
