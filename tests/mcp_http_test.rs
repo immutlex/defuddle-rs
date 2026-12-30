@@ -163,25 +163,32 @@ async fn listen_stdin_refuses_a_bound_but_not_listening_unix_stream() {
     listen_stdin_rejects(fd, "SO_ACCEPTCONN=0").await;
 }
 
-/// Sends one request on `socket` and returns the response head and body.
+/// Writes one request on `socket`.
 #[cfg(unix)]
-async fn exchange(
+async fn send(
     socket: &mut tokio::io::BufReader<tokio::net::UnixStream>,
+    method: &str,
     session: Option<&str>,
     close: bool,
     body: &str,
-) -> (String, String) {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+) {
+    use tokio::io::AsyncWriteExt;
 
     let session = session
         .map(|id| format!("Mcp-Session-Id: {id}\r\n"))
         .unwrap_or_default();
     let close = if close { "Connection: close\r\n" } else { "" };
     let request = format!(
-        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{session}{close}Content-Length: {}\r\n\r\n{body}",
+        "{method} /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{session}{close}Content-Length: {}\r\n\r\n{body}",
         body.len(),
     );
     socket.write_all(request.as_bytes()).await.unwrap();
+}
+
+#[cfg(unix)]
+async fn read_head(socket: &mut tokio::io::BufReader<tokio::net::UnixStream>) -> String {
+    use tokio::io::AsyncBufReadExt;
+
     let mut head = String::new();
     while !head.ends_with("\r\n\r\n") {
         assert_ne!(
@@ -190,6 +197,16 @@ async fn exchange(
             "no head: {head:?}"
         );
     }
+    head
+}
+
+#[cfg(unix)]
+async fn read_body(
+    socket: &mut tokio::io::BufReader<tokio::net::UnixStream>,
+    head: &str,
+) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
     let lower = head.to_ascii_lowercase();
     let mut content = Vec::new();
     if lower.contains("transfer-encoding: chunked") {
@@ -212,28 +229,60 @@ async fn exchange(
         content.resize(length, 0);
         socket.read_exact(&mut content).await.unwrap();
     }
-    if !close.is_empty() {
+    String::from_utf8(content).unwrap()
+}
+
+/// Sends one POST on `socket` and returns the response head and body.
+#[cfg(unix)]
+async fn exchange(
+    socket: &mut tokio::io::BufReader<tokio::net::UnixStream>,
+    session: Option<&str>,
+    close: bool,
+    body: &str,
+) -> (String, String) {
+    use tokio::io::AsyncReadExt;
+
+    send(socket, "POST", session, close, body).await;
+    let head = read_head(socket).await;
+    let content = read_body(socket, &head).await;
+    if close {
         // The server's end of stream: it has let this connection go.
         socket.read_to_end(&mut Vec::new()).await.unwrap();
     }
-    (head, String::from_utf8(content).unwrap())
+    (head, content)
+}
+
+/// Closes this end and reads to the server's end of stream.
+#[cfg(unix)]
+async fn leave(mut socket: tokio::io::BufReader<tokio::net::UnixStream>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    socket.get_mut().shutdown().await.unwrap();
+    // A reset ends the stream as well as an orderly close does.
+    let _ = socket.read_to_end(&mut Vec::new()).await;
 }
 
 /// A sessionful server on an inherited Unix listener, its socket path and the
 /// directory that holds it.
 #[cfg(unix)]
-fn sessionful_server() -> (tokio::process::Child, std::path::PathBuf, tempfile::TempDir) {
+fn sessionful_server(
+    arguments: &[&str],
+    broker: Option<&std::path::Path>,
+) -> (tokio::process::Child, std::path::PathBuf, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sessions.sock");
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let fd: std::os::fd::OwnedFd = listener.into();
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_defuddle-mcp"))
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_defuddle-mcp"));
+    command
         .args(["http", "--listen-stdin"])
+        .args(arguments)
         .stdin(std::process::Stdio::from(fd))
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    (child, path, dir)
+        .kill_on_drop(true);
+    if let Some(broker) = broker {
+        command.env("KAGMUS_BROKER_SOCKET", broker);
+    }
+    (command.spawn().unwrap(), path, dir)
 }
 
 #[cfg(unix)]
@@ -245,6 +294,10 @@ async fn connect(path: &std::path::Path) -> tokio::io::BufReader<tokio::net::Uni
 const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#;
 #[cfg(unix)]
 const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+#[cfg(unix)]
+const PING: &str = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+#[cfg(unix)]
+const FETCH: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fetch_url_markdown","arguments":{"url":"https://approved.example/article"}}}"#;
 
 #[cfg(unix)]
 fn session_id(head: &str) -> String {
@@ -257,27 +310,119 @@ fn session_id(head: &str) -> String {
         .unwrap_or_else(|| panic!("no session id in {head:?}"))
 }
 
+/// Initializes on a connection that closes, and returns the session.
 #[cfg(unix)]
-#[tokio::test]
-async fn a_session_ends_when_its_last_connection_ends() {
-    let (_child, path, _dir) = sessionful_server();
-    let (head, _) = exchange(&mut connect(&path).await, None, true, INITIALIZE).await;
-    let id = session_id(&head);
+async fn initialize(path: &std::path::Path) -> String {
+    let (head, _) = exchange(&mut connect(path).await, None, true, INITIALIZE).await;
+    session_id(&head)
+}
 
-    let (head, body) = exchange(&mut connect(&path).await, Some(&id), true, INITIALIZED).await;
-    assert!(head.starts_with("HTTP/1.1 404"), "{head:?} {body:?}");
+/// The status line of a ping for `session` on a connection of its own.
+#[cfg(unix)]
+async fn ping(path: &std::path::Path, session: &str) -> String {
+    let (head, _) = exchange(&mut connect(path).await, Some(session), true, PING).await;
+    head.lines().next().unwrap().to_owned()
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_session_lasts_while_one_of_its_connections_does() {
-    let (_child, path, _dir) = sessionful_server();
+async fn a_client_that_only_posts_on_separate_connections_keeps_its_session() {
+    let (_child, path, _dir) = sessionful_server(&[], None);
+    let id = initialize(&path).await;
+
+    let (head, body) = exchange(&mut connect(&path).await, Some(&id), true, INITIALIZED).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head:?} {body:?}");
+    assert!(ping(&path, &id).await.contains("200"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_listening_session_ends_with_its_last_connection() {
+    let (_child, path, _dir) = sessionful_server(&[], None);
+    let id = initialize(&path).await;
+    let mut stream = connect(&path).await;
+    send(&mut stream, "GET", Some(&id), false, "").await;
+    assert!(read_head(&mut stream).await.starts_with("HTTP/1.1 200"));
+    leave(stream).await;
+
+    assert!(ping(&path, &id).await.contains("404"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_listening_session_lasts_while_one_of_its_connections_does() {
+    let (_child, path, _dir) = sessionful_server(&[], None);
+    let mut held = connect(&path).await;
+    let (head, _) = exchange(&mut held, None, false, INITIALIZE).await;
+    let id = session_id(&head);
+    let mut stream = connect(&path).await;
+    send(&mut stream, "GET", Some(&id), false, "").await;
+    assert!(read_head(&mut stream).await.starts_with("HTTP/1.1 200"));
+    leave(stream).await;
+
+    let (head, body) = exchange(&mut held, Some(&id), false, PING).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head:?} {body:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delete_ends_a_session() {
+    let (_child, path, _dir) = sessionful_server(&[], None);
+    let id = initialize(&path).await;
+    let mut socket = connect(&path).await;
+    send(&mut socket, "DELETE", Some(&id), true, "").await;
+    assert!(read_head(&mut socket).await.starts_with("HTTP/1.1 2"));
+
+    assert!(ping(&path, &id).await.contains("404"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn at_the_limit_the_session_longest_without_a_connection_is_ended() {
+    let (_child, path, _dir) = sessionful_server(&["--max-sessions", "2"], None);
+    let first = initialize(&path).await;
+    let second = initialize(&path).await;
+    // The first leaves a connection again, after the second did.
+    assert!(ping(&path, &first).await.contains("200"));
+    let third = initialize(&path).await;
+
+    assert!(ping(&path, &second).await.contains("404"));
+    assert!(ping(&path, &first).await.contains("200"));
+    assert!(ping(&path, &third).await.contains("200"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn at_the_limit_a_new_client_is_refused_while_every_session_is_connected() {
+    let (_child, path, _dir) = sessionful_server(&["--max-sessions", "1"], None);
     let mut held = connect(&path).await;
     let (head, _) = exchange(&mut held, None, false, INITIALIZE).await;
     let id = session_id(&head);
 
-    let (head, body) = exchange(&mut connect(&path).await, Some(&id), true, INITIALIZED).await;
-    assert!(head.starts_with("HTTP/1.1 202"), "{head:?} {body:?}");
-    let (head, body) = exchange(&mut held, Some(&id), false, INITIALIZED).await;
-    assert!(head.starts_with("HTTP/1.1 202"), "{head:?} {body:?}");
+    let (head, body) = exchange(&mut connect(&path).await, None, true, INITIALIZE).await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head:?} {body:?}");
+    assert!(body.contains("--max-sessions"), "{body:?}");
+
+    let (head, body) = exchange(&mut held, Some(&id), false, PING).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head:?} {body:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_with_a_running_request_is_never_ended() {
+    let broker_dir = tempfile::tempdir().unwrap();
+    let broker_path = broker_dir.path().join("broker.sock");
+    let broker = tokio::net::UnixListener::bind(&broker_path).unwrap();
+    let (_child, path, _dir) = sessionful_server(&["--max-sessions", "1"], Some(&broker_path));
+    let id = initialize(&path).await;
+
+    let mut running = connect(&path).await;
+    send(&mut running, "POST", Some(&id), false, FETCH).await;
+    // The fetch is running for as long as the broker keeps its connection.
+    let (_fetching, _) = broker.accept().await.unwrap();
+    leave(running).await;
+
+    let (head, body) = exchange(&mut connect(&path).await, None, true, INITIALIZE).await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head:?} {body:?}");
+    assert!(body.contains("running request"), "{body:?}");
 }
