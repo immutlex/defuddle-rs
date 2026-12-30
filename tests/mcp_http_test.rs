@@ -1,6 +1,5 @@
 use std::error::Error;
 
-use axum::Router;
 use rmcp::{
     ClientHandler, ServiceExt,
     model::ClientInfo,
@@ -18,13 +17,11 @@ impl ClientHandler for DummyClient {
 
 #[tokio::test]
 async fn streamable_http_server_lists_defuddle_tools() -> Result<(), Box<dyn Error>> {
-    let service = defuddle_rs::mcp::DefuddleMcpServer::streamable_http_service(
-        StreamableHttpServerConfig::default()
-            .with_legacy_session_mode(false)
-            .with_json_response(true)
-            .with_sse_keep_alive(None),
+    let router = defuddle_rs::mcp::DefuddleMcpServer::stateless_http_router(
+        "/mcp",
+        StreamableHttpServerConfig::default().with_json_response(true),
+        None,
     );
-    let router = Router::new().nest_service("/mcp", service);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
 

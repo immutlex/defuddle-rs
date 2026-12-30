@@ -2,8 +2,7 @@ use std::error::Error;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use axum::Router;
-use defuddle_rs::mcp::{ClientConnection, DefuddleMcpServer};
+use defuddle_rs::mcp::DefuddleMcpServer;
 use rmcp::{
     ServiceExt,
     transport::{stdio, streamable_http_server::StreamableHttpServerConfig},
@@ -44,20 +43,17 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
     let options = HttpOptions::parse(args)?;
     let path = normalize_path(&options.path);
 
-    let config = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(!options.stateless)
-        .with_json_response(options.json_response);
+    let config = StreamableHttpServerConfig::default().with_json_response(options.json_response);
     // A limit is given exactly when there are sessions to limit.
-    let router = match options.max_sessions {
+    let service = match options.max_sessions {
         Some(max_sessions) => DefuddleMcpServer::streamable_http_router(
             &path,
             config,
             options.workspace_root,
             max_sessions,
         ),
-        None => stateless_router(&path, config, options.workspace_root),
+        None => DefuddleMcpServer::stateless_http_router(&path, config, options.workspace_root),
     };
-    let service = router.into_make_service_with_connect_info::<ClientConnection>();
     if options.listen_stdin {
         #[cfg(unix)]
         {
@@ -83,19 +79,6 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
 
     axum::serve(listener, service).await?;
     Ok(())
-}
-
-/// A server that keeps no sessions.
-fn stateless_router(
-    path: &str,
-    config: StreamableHttpServerConfig,
-    workspace_root: Option<PathBuf>,
-) -> Router {
-    let workspace_root =
-        workspace_root.or_else(|| std::env::var_os("DEFUDDLE_WORKSPACE_ROOT").map(PathBuf::from));
-    let service =
-        DefuddleMcpServer::streamable_http_service_with_workspace_root(config, workspace_root);
-    Router::new().nest_service(path, service)
 }
 
 /// Refuse an inherited stdin that is not a listening stream socket. Without this, a

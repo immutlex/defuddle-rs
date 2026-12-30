@@ -42,3 +42,10 @@
 - NEW: without `--stateless` it refuses to start and names `--max-sessions`;
   with `--stateless` it refuses the flag.
 - WHY: a limit has no hidden default.
+
+## The library's HTTP server carries its session limit and connections in its type
+
+WHY: an embedder could serve the router without the connection information, and the limit was then skipped.
+
+- `streamable_http_server_lists_defuddle_tools`. OLD: built `streamable_http_service` and mounted it itself. NEW: serves
+  `stateless_http_router`; `streamable_http_service` and `streamable_http_service_with_workspace_root` are gone.

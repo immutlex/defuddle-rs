@@ -1,19 +1,23 @@
-//! What ends an MCP session: its DELETE; for a client that was listening on the
-//! event stream, the close of its last connection; and, at the limit of kept
+//! What ends an MCP session: its DELETE; the end of its listening stream
+//! together with the client's last connection; and, at the limit of kept
 //! sessions, a new client's need for the room. No duration ends one.
 //!
 //! A session with a running request is never ended to make room.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::serve::IncomingStream;
+use hyper::body::Frame;
 use rmcp::transport::streamable_http_server::session::{
     SessionId, SessionManager, local::LocalSessionManager,
 };
@@ -27,8 +31,9 @@ pub(super) struct Sessions {
     manager: Arc<LocalSessionManager>,
     max: NonZeroUsize,
     kept: Mutex<Kept>,
-    /// One new session is admitted at a time.
-    admitting: tokio::sync::Mutex<()>,
+    /// Held to accept a request, and to remove and close a session, so that a
+    /// session is never closed under a request just accepted.
+    gate: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -42,7 +47,11 @@ struct Kept {
 struct Session {
     connections: usize,
     running: usize,
-    listening: bool,
+    /// Listening streams open now.
+    listening: usize,
+    /// A listening stream was cut and the client has sent nothing since.
+    cut: bool,
+    listened: bool,
     /// When its last connection closed.
     left: u64,
     ended: bool,
@@ -54,8 +63,7 @@ impl Session {
     }
 }
 
-/// One client connection. Serve the router from `streamable_http_router` with
-/// `into_make_service_with_connect_info::<ClientConnection>()`.
+/// One client connection, as the server from `streamable_http_router` sees it.
 #[derive(Clone, Default)]
 pub struct ClientConnection(Arc<Mutex<Held>>);
 
@@ -77,7 +85,7 @@ impl Sessions {
             manager,
             max,
             kept: Mutex::default(),
-            admitting: tokio::sync::Mutex::default(),
+            gate: tokio::sync::Mutex::default(),
         })
     }
 
@@ -87,10 +95,6 @@ impl Sessions {
 
     async fn exists(&self, id: &SessionId) -> bool {
         matches!(self.manager.has_session(id).await, Ok(true))
-    }
-
-    fn has_ended(&self, id: &SessionId) -> bool {
-        self.kept().sessions.get(id).is_some_and(|s| s.ended)
     }
 
     fn join(self: &Arc<Self>, connection: &ClientConnection, id: &SessionId) {
@@ -119,18 +123,54 @@ impl Sessions {
         self.settle(id);
     }
 
-    fn run(self: &Arc<Self>, id: &SessionId) -> Running {
-        self.kept().sessions.entry(id.clone()).or_default().running += 1;
-        Running {
+    /// Accepts a request that names `id`, or answers that the session is over.
+    async fn accept(
+        self: &Arc<Self>,
+        connection: &ClientConnection,
+        id: &SessionId,
+        runs: bool,
+    ) -> Result<Option<Running>, StatusCode> {
+        let _gate = self.gate.lock().await;
+        let exists = self.exists(id).await;
+        let mut held = connection.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut kept = self.kept();
+        if kept.sessions.get(id).is_some_and(|session| session.ended) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if !exists {
+            return Ok(None);
+        }
+        held.sessions.get_or_insert_with(|| Arc::clone(self));
+        let first = held.ids.insert(id.clone());
+        let session = kept.sessions.entry(id.clone()).or_default();
+        session.connections += usize::from(first);
+        // The client goes on, whatever became of its stream.
+        session.cut = false;
+        session.running += usize::from(runs);
+        Ok(runs.then(|| Running {
             sessions: Arc::clone(self),
             id: id.clone(),
-        }
+        }))
     }
 
-    fn listen(&self, id: &SessionId) {
-        if let Some(session) = self.kept().sessions.get_mut(id) {
-            session.listening = true;
-        }
+    fn has_listened(&self, id: &SessionId) -> bool {
+        self.kept().sessions.get(id).is_some_and(|s| s.listened)
+    }
+
+    /// The session is listening for as long as `response`'s stream is open.
+    fn listen(self: &Arc<Self>, id: &SessionId, response: Response) -> Response {
+        let Some(session) = self.kept().sessions.get_mut(id).map(|session| {
+            session.listening += 1;
+            session.listened = true;
+            Listening {
+                sessions: Arc::clone(self),
+                id: id.clone(),
+                finished: false,
+            }
+        }) else {
+            return response;
+        };
+        response.map(|body| Body::new(ListeningBody { body, session }))
     }
 
     fn forget(&self, id: &SessionId) {
@@ -140,7 +180,9 @@ impl Sessions {
     /// Ends the session if its listening client has gone.
     fn settle(self: &Arc<Self>, id: &SessionId) {
         match self.kept().sessions.get_mut(id) {
-            Some(session) if session.listening && session.unattended() => session.ended = true,
+            Some(session) if (session.listening > 0 || session.cut) && session.unattended() => {
+                session.ended = true;
+            }
             _ => return,
         }
         // Without a runtime the server is being torn down, sessions and all.
@@ -155,6 +197,13 @@ impl Sessions {
             tracing::warn!(%error, "closing an MCP session failed");
         }
         self.forget(id);
+    }
+
+    /// The sessions that are over and not yet closed.
+    fn ended(&self) -> Vec<SessionId> {
+        let kept = self.kept();
+        let ended = kept.sessions.iter().filter(|(_, session)| session.ended);
+        ended.map(|(id, _)| id.clone()).collect()
     }
 
     /// The session that has been without a connection the longest.
@@ -172,7 +221,11 @@ impl Sessions {
 
     /// Makes room for the new session `id`, or ends it and says it cannot.
     async fn admit(&self, id: &SessionId) -> bool {
-        let _one_at_a_time = self.admitting.lock().await;
+        let _gate = self.gate.lock().await;
+        // One that is over already gives its room without ending another.
+        for over in self.ended() {
+            self.close(&over).await;
+        }
         while self.manager.sessions.read().await.len() > self.max.get() {
             let Some(oldest) = self.longest_unattended() else {
                 self.close(id).await;
@@ -181,6 +234,46 @@ impl Sessions {
             self.close(&oldest).await;
         }
         true
+    }
+}
+
+/// Held by the body of a listening stream.
+struct Listening {
+    sessions: Arc<Sessions>,
+    id: SessionId,
+    finished: bool,
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        if let Some(session) = self.sessions.kept().sessions.get_mut(&self.id) {
+            session.listening -= 1;
+            // Dropped unfinished, it was cut.
+            session.cut |= !self.finished;
+        }
+        self.sessions.settle(&self.id);
+    }
+}
+
+/// A listening stream's body, which knows whether it came to its own end.
+struct ListeningBody {
+    body: Body,
+    session: Listening,
+}
+
+impl HttpBody for ListeningBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(context);
+        if matches!(frame, Poll::Ready(None | Some(Err(_)))) {
+            self.session.finished = true;
+        }
+        frame
     }
 }
 
@@ -239,25 +332,26 @@ async fn named(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if sessions.has_ended(&id) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     let method = request.method().clone();
     let resumed = request.headers().contains_key("last-event-id");
-    if sessions.exists(&id).await {
-        sessions.join(&connection, &id);
-        if method == Method::POST {
-            let running = Arc::new(sessions.run(&id));
-            request.extensions_mut().insert(running);
+    match sessions
+        .accept(&connection, &id, method == Method::POST)
+        .await
+    {
+        Ok(Some(running)) => {
+            request.extensions_mut().insert(Arc::new(running));
         }
+        Ok(None) => {}
+        Err(status) => return status.into_response(),
     }
     let response = next.run(request).await;
     if response.status().is_success() {
         if method == Method::DELETE {
             sessions.forget(&id);
-        } else if method == Method::GET && !resumed {
-            // A stream opened afresh says this client is listening.
-            sessions.listen(&id);
+        } else if method == Method::GET && (!resumed || sessions.has_listened(&id)) {
+            // A stream opened afresh says this client is listening; a resumed
+            // one does if the client has listened before.
+            return sessions.listen(&id, response);
         }
     }
     response
@@ -295,10 +389,7 @@ impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for ClientConnection
     fn connect_info(stream: IncomingStream<'_, tokio::net::TcpListener>) -> Self {
         // With no duration ending a session, the operating system's keepalive
         // is what reports a peer that vanished without closing.
-        #[cfg(unix)]
         keep_alive(stream.io());
-        #[cfg(not(unix))]
-        let _ = stream;
         Self::default()
     }
 }
@@ -324,6 +415,29 @@ fn keep_alive(stream: &tokio::net::TcpStream) {
             libc::SO_KEEPALIVE,
             (&raw const on).cast(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(%error, "TCP keepalive was not set on a client connection");
+    }
+}
+
+#[cfg(windows)]
+fn keep_alive(stream: &tokio::net::TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{SO_KEEPALIVE, SOCKET, SOL_SOCKET, setsockopt};
+
+    let on: i32 = 1;
+    // SAFETY: the socket is open for the duration of the call, and `on` is a
+    // readable i32 of the stated length.
+    let result = unsafe {
+        setsockopt(
+            stream.as_raw_socket() as SOCKET,
+            SOL_SOCKET,
+            SO_KEEPALIVE,
+            (&raw const on).cast(),
+            std::mem::size_of::<i32>() as i32,
         )
     };
     if result != 0 {
