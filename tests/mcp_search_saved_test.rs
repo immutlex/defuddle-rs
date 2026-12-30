@@ -143,7 +143,13 @@ mod inherited {
         };
         let fd: OwnedFd = std::os::unix::net::UnixListener::bind(&session.socket)?.into();
         let mut child = binary()
-            .args(["http", "--listen-stdin", "--workspace-root"])
+            .args([
+                "http",
+                "--listen-stdin",
+                "--max-sessions",
+                "8",
+                "--workspace-root",
+            ])
             .arg(&root)
             .env("DEFUDDLE_WORKSPACE_ROOT", &outside)
             .stdin(Stdio::from(fd))

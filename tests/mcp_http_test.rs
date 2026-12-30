@@ -327,7 +327,7 @@ async fn ping(path: &std::path::Path, session: &str) -> String {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_client_that_only_posts_on_separate_connections_keeps_its_session() {
-    let (_child, path, _dir) = sessionful_server(&[], None);
+    let (_child, path, _dir) = sessionful_server(&["--max-sessions", "8"], None);
     let id = initialize(&path).await;
 
     let (head, body) = exchange(&mut connect(&path).await, Some(&id), true, INITIALIZED).await;
@@ -338,7 +338,7 @@ async fn a_client_that_only_posts_on_separate_connections_keeps_its_session() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_listening_session_ends_with_its_last_connection() {
-    let (_child, path, _dir) = sessionful_server(&[], None);
+    let (_child, path, _dir) = sessionful_server(&["--max-sessions", "8"], None);
     let id = initialize(&path).await;
     let mut stream = connect(&path).await;
     send(&mut stream, "GET", Some(&id), false, "").await;
@@ -351,7 +351,7 @@ async fn a_listening_session_ends_with_its_last_connection() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_listening_session_lasts_while_one_of_its_connections_does() {
-    let (_child, path, _dir) = sessionful_server(&[], None);
+    let (_child, path, _dir) = sessionful_server(&["--max-sessions", "8"], None);
     let mut held = connect(&path).await;
     let (head, _) = exchange(&mut held, None, false, INITIALIZE).await;
     let id = session_id(&head);
@@ -367,7 +367,7 @@ async fn a_listening_session_lasts_while_one_of_its_connections_does() {
 #[cfg(unix)]
 #[tokio::test]
 async fn delete_ends_a_session() {
-    let (_child, path, _dir) = sessionful_server(&[], None);
+    let (_child, path, _dir) = sessionful_server(&["--max-sessions", "8"], None);
     let id = initialize(&path).await;
     let mut socket = connect(&path).await;
     send(&mut socket, "DELETE", Some(&id), true, "").await;
@@ -425,4 +425,31 @@ async fn a_session_with_a_running_request_is_never_ended() {
     let (head, body) = exchange(&mut connect(&path).await, None, true, INITIALIZE).await;
     assert!(head.starts_with("HTTP/1.1 503"), "{head:?} {body:?}");
     assert!(body.contains("running request"), "{body:?}");
+}
+
+/// The refusal comes from reading the arguments, before the socket is looked at:
+/// the connected stream stops a build that has a default from serving.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_sessionful_server_without_a_session_limit_is_refused_by_name() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (server_end, _client_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_defuddle-mcp"))
+        .args(["http", "--listen-stdin"])
+        .stdin(Stdio::from(std::os::fd::OwnedFd::from(server_end)))
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+    let first = stderr.next_line().await.unwrap();
+    assert!(
+        first
+            .as_deref()
+            .is_some_and(|line| line.contains("--max-sessions")),
+        "the missing limit must be named; first stderr line: {first:?}"
+    );
+    assert!(!child.wait().await.unwrap().success());
 }
