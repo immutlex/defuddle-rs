@@ -28,7 +28,12 @@ than `--max-body-bytes` are not searched and are listed in
 
 `--max-body-bytes` (one fetched body or saved file held in memory),
 `--max-redirects` and `--max-message-bytes` (one incoming MCP message held in
-memory) have no default: the server does not start without all three. A longer
+memory) come from `defuddle-limits.toml` in the folder of the program; a flag
+overrides the file, so the flags in the examples below may be left out. No number
+is compiled in: a missing file, a missing or unknown key and 0 are each refused
+by name before anything starts, so copy the file with the program. The HTTP
+listening line shows each value and whether it came from the file or the
+operator. `--max-sessions` depends on the site and stays required. A longer
 message ends a stdio session with an error; over HTTP it is answered 413.
 
 ## Build

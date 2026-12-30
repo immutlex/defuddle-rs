@@ -432,16 +432,8 @@ async fn search_saved_finds_a_brokered_loopback_page_saved_over_stdio() -> Resul
 }
 
 #[tokio::test]
-async fn every_limit_is_required_and_zero_is_refused_by_name() -> Result<(), Box<dyn Error>> {
+async fn a_zero_flag_is_refused_by_name() -> Result<(), Box<dyn Error>> {
     for (arguments, named) in [
-        (
-            &["stdio"][..],
-            &["--max-body-bytes", "--max-redirects", "--max-message-bytes"][..],
-        ),
-        (
-            &["http", "--stateless", "--bind", "unbindable"],
-            &["--max-body-bytes", "--max-redirects", "--max-message-bytes"],
-        ),
         (
             &["stdio", "--max-message-bytes", "0"],
             &["--max-message-bytes"],

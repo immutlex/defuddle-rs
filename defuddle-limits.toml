@@ -1,0 +1,12 @@
+# The limits of the defuddle-mcp beside this file. A flag of the same name
+# (--max-body-bytes, ...) overrides one. Every value is a whole number above 0.
+
+# Bytes of one fetched page or saved Markdown file held in memory, after
+# decompression. A longer page is refused; a longer file is listed, not searched.
+max_body_bytes = 4194304
+
+# Redirects one fetch follows before it is refused.
+max_redirects = 5
+
+# Bytes of one incoming MCP message held in memory. A longer one is refused.
+max_message_bytes = 8388608
