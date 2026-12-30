@@ -26,8 +26,10 @@ whole document. Paths are workspace-relative. Search skips symlinks. Files longe
 than `--max-body-bytes` are not searched and are listed in
 `over_max_body_bytes`. No matches returns an empty `results` array.
 
-Neither `--max-body-bytes` (one fetched body or saved file held in memory) nor
-`--max-redirects` has a default: the server does not start without both.
+`--max-body-bytes` (one fetched body or saved file held in memory),
+`--max-redirects` and `--max-message-bytes` (one incoming MCP message held in
+memory) have no default: the server does not start without all three. A longer
+message ends a stdio session with an error; over HTTP it is answered 413.
 
 ## Build
 
@@ -46,13 +48,13 @@ npm run build:mcp:release
 Run the MCP server over stdio:
 
 ```bash
-target/release/defuddle-mcp stdio --max-body-bytes 4194304 --max-redirects 5
+target/release/defuddle-mcp stdio --max-body-bytes 4194304 --max-redirects 5 --max-message-bytes 8388608
 ```
 
 You can also spell the mode explicitly:
 
 ```bash
-target/release/defuddle-mcp stdio --max-body-bytes 4194304 --max-redirects 5
+target/release/defuddle-mcp stdio --max-body-bytes 4194304 --max-redirects 5 --max-message-bytes 8388608
 ```
 
 ### Example MCP config
@@ -62,7 +64,7 @@ target/release/defuddle-mcp stdio --max-body-bytes 4194304 --max-redirects 5
   "mcpServers": {
     "defuddle": {
       "command": "/absolute/path/to/defuddle-rs/target/release/defuddle-mcp",
-      "args": ["stdio", "--max-body-bytes", "4194304", "--max-redirects", "5"],
+      "args": ["stdio", "--max-body-bytes", "4194304", "--max-redirects", "5", "--max-message-bytes", "8388608"],
       "cwd": "/absolute/path/to/defuddle-rs"
     }
   }
@@ -74,13 +76,13 @@ target/release/defuddle-mcp stdio --max-body-bytes 4194304 --max-redirects 5
 Run the MCP server over streamable HTTP:
 
 ```bash
-target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp --max-sessions 128 --max-body-bytes 4194304 --max-redirects 5
+target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp --max-sessions 128 --max-body-bytes 4194304 --max-redirects 5 --max-message-bytes 8388608
 ```
 
 For stateless JSON responses instead of SSE framing:
 
 ```bash
-target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp --stateless --json-response --max-body-bytes 4194304 --max-redirects 5
+target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp --stateless --json-response --max-body-bytes 4194304 --max-redirects 5 --max-message-bytes 8388608
 ```
 
 ### HTTP endpoint

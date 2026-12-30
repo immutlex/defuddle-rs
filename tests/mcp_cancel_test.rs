@@ -83,6 +83,8 @@ async fn cancelled_fetch_closes_the_broker_stream() -> Result<(), Box<dyn Error>
             "4194304",
             "--max-redirects",
             "5",
+            "--max-message-bytes",
+            "8388608",
             "--workspace-root",
         ])
         .arg(&workspace)

@@ -70,6 +70,8 @@ async fn inherited_unix_listener_serves_mcp() {
             "4194304",
             "--max-redirects",
             "5",
+            "--max-message-bytes",
+            "8388608",
             "--stateless",
             "--json-response",
         ])
@@ -133,6 +135,8 @@ async fn listen_stdin_rejects(fd: std::os::fd::OwnedFd, expected: &str) {
             "4194304",
             "--max-redirects",
             "5",
+            "--max-message-bytes",
+            "8388608",
             "--stateless",
             "--json-response",
         ])
@@ -301,6 +305,8 @@ fn sessionful_server(
             "4194304",
             "--max-redirects",
             "5",
+            "--max-message-bytes",
+            "8388608",
         ])
         .args(arguments)
         .stdin(std::process::Stdio::from(fd))
@@ -470,6 +476,8 @@ async fn a_sessionful_server_without_a_session_limit_is_refused_by_name() {
             "4194304",
             "--max-redirects",
             "5",
+            "--max-message-bytes",
+            "8388608",
         ])
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(server_end)))
         .stderr(Stdio::piped())

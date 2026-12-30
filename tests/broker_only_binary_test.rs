@@ -32,6 +32,8 @@ async fn spawn_binary(
             "4194304",
             "--max-redirects",
             "5",
+            "--max-message-bytes",
+            "8388608",
         ])
         .env_remove("KAGMUS_BROKER_SOCKET")
         .env_remove("DEFUDDLE_WORKSPACE_ROOT");

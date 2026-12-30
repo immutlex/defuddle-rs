@@ -66,3 +66,9 @@ WHY: a limit has no hidden default, and nothing is cut or skipped without saying
 - `search_saved_lists_and_ranks_confined_markdown_on_inherited_http`. OLD: `limit` was optional (default 10) and 51 was
   refused; files over 1 MiB were skipped silently. NEW: `limit` is required, 0 and a missing `limit` are refused, 51 is
   served, the answer carries `total_matches` and `notice`, and `over_max_body_bytes` names the oversized file.
+
+## `defuddle-mcp` takes a message bound
+
+- `tests/mcp_search_saved_test.rs`, `every_limit_is_required_and_zero_is_refused_by_name`. OLD: two
+  flags are named when missing. NEW: three, and `--max-message-bytes 0` is refused. WHY: the
+  transport's own input bound was none on stdio and a library default over HTTP.

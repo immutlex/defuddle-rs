@@ -1,6 +1,10 @@
 use std::error::Error;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, ready};
 
 use defuddle_rs::FetchLimits;
 use defuddle_rs::mcp::{ClientListener, DefuddleMcpServer};
@@ -8,6 +12,7 @@ use rmcp::{
     ServiceExt,
     transport::{stdio, streamable_http_server::StreamableHttpServerConfig},
 };
+use tokio::io::{AsyncRead, ReadBuf};
 
 const DEFAULT_BIND: &str = "127.0.0.1:8080";
 const DEFAULT_PATH: &str = "/mcp";
@@ -31,22 +36,77 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 async fn run_stdio(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let options = CommonOptions::parse(args)?;
-    let limits = options.limits.required()?;
+    let (limits, max_message_bytes) = options.limits.required()?;
     let server = match options.workspace_root {
         Some(root) => DefuddleMcpServer::with_workspace_root(Some(root), limits),
         None => DefuddleMcpServer::new(limits),
     };
-    let running = server.serve(stdio()).await?;
-    running.waiting().await?;
-    Ok(())
+    let (stdin, stdout) = stdio();
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let stdin = BoundedLines {
+        inner: stdin,
+        maximum: max_message_bytes.get(),
+        line: 0,
+        exceeded: Arc::clone(&exceeded),
+    };
+    // The refused read ends the session, which the service reports as a close.
+    let outcome = match server.serve((stdin, stdout)).await {
+        Ok(running) => running
+            .waiting()
+            .await
+            .map(drop)
+            .map_err(Box::<dyn Error>::from),
+        Err(error) => Err(error.into()),
+    };
+    if exceeded.load(Ordering::Relaxed) {
+        return Err(
+            format!("a client message exceeds --max-message-bytes ({max_message_bytes})").into(),
+        );
+    }
+    outcome
+}
+
+/// Standard input that fails once one line, its newline included, is longer
+/// than `maximum`; the MCP transport itself reads a line of any length.
+struct BoundedLines {
+    inner: tokio::io::Stdin,
+    maximum: usize,
+    line: usize,
+    exceeded: Arc<AtomicBool>,
+}
+
+impl AsyncRead for BoundedLines {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buffer.filled().len();
+        ready!(Pin::new(&mut self.inner).poll_read(context, buffer))?;
+        for byte in &buffer.filled()[before..] {
+            self.line += 1;
+            if self.line > self.maximum {
+                self.exceeded.store(true, Ordering::Relaxed);
+                return Poll::Ready(Err(std::io::Error::other(
+                    "a message exceeds --max-message-bytes",
+                )));
+            }
+            if *byte == b'\n' {
+                self.line = 0;
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
 }
 
 async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let options = HttpOptions::parse(args)?;
     let path = normalize_path(&options.path);
-    let limits = options.limits.required()?;
+    let (limits, max_message_bytes) = options.limits.required()?;
 
-    let config = StreamableHttpServerConfig::default().with_json_response(options.json_response);
+    let config = StreamableHttpServerConfig::default()
+        .with_json_response(options.json_response)
+        .with_max_request_body_bytes(max_message_bytes.get());
     // A limit is given exactly when there are sessions to limit.
     let service = match options.max_sessions {
         Some(max_sessions) => DefuddleMcpServer::streamable_http_router(
@@ -82,7 +142,10 @@ async fn run_http(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
     let bind = options.bind.as_deref().unwrap_or(DEFAULT_BIND);
     let listener = tokio::net::TcpListener::bind(bind).await?;
 
-    eprintln!("defuddle-mcp serving streamable HTTP on http://{bind}{path}");
+    eprintln!(
+        "defuddle-mcp serving streamable HTTP on http://{}{path}",
+        listener.local_addr()?
+    );
 
     axum::serve(ClientListener::new(listener), service).await?;
     Ok(())
@@ -149,6 +212,7 @@ struct HttpOptions {
 struct LimitFlags {
     max_body_bytes: Option<NonZeroUsize>,
     max_redirects: Option<NonZeroUsize>,
+    max_message_bytes: Option<NonZeroUsize>,
 }
 
 impl LimitFlags {
@@ -161,6 +225,7 @@ impl LimitFlags {
         let slot = match flag {
             "--max-body-bytes" => &mut self.max_body_bytes,
             "--max-redirects" => &mut self.max_redirects,
+            "--max-message-bytes" => &mut self.max_message_bytes,
             _ => return Ok(false),
         };
         *slot = Some(
@@ -171,13 +236,23 @@ impl LimitFlags {
         Ok(true)
     }
 
-    fn required(&self) -> Result<FetchLimits, Box<dyn Error>> {
-        match (self.max_body_bytes, self.max_redirects) {
-            (Some(max_body_bytes), Some(max_redirects)) => Ok(FetchLimits {
-                max_body_bytes,
-                max_redirects,
-            }),
-            _ => Err("--max-body-bytes N and --max-redirects N are required".into()),
+    fn required(&self) -> Result<(FetchLimits, NonZeroUsize), Box<dyn Error>> {
+        match (
+            self.max_body_bytes,
+            self.max_redirects,
+            self.max_message_bytes,
+        ) {
+            (Some(max_body_bytes), Some(max_redirects), Some(max_message_bytes)) => Ok((
+                FetchLimits {
+                    max_body_bytes,
+                    max_redirects,
+                },
+                max_message_bytes,
+            )),
+            _ => Err(
+                "--max-body-bytes N, --max-redirects N and --max-message-bytes N are required"
+                    .into(),
+            ),
         }
     }
 }
@@ -297,9 +372,9 @@ fn normalize_path(path: &str) -> String {
 fn print_help() {
     eprintln!(
         "defuddle-mcp\n\n\
-Usage:\n  defuddle-mcp [stdio] --max-body-bytes N --max-redirects N\n  defuddle-mcp http --max-body-bytes N --max-redirects N [--bind ADDR | --listen-stdin] [--path PATH] (--max-sessions N | --stateless [--json-response])\n\n\
+Usage:\n  defuddle-mcp [stdio] --max-body-bytes N --max-redirects N --max-message-bytes N\n  defuddle-mcp http --max-body-bytes N --max-redirects N --max-message-bytes N [--bind ADDR | --listen-stdin] [--path PATH] (--max-sessions N | --stateless [--json-response])\n\n\
 Modes:\n  stdio   Run the MCP server over stdio (default)\n  http    Run the MCP server over streamable HTTP\n\n\
-Options:\n  --workspace-root DIR  Confine fetch_and_save_markdown and search_saved below this directory\n  --max-body-bytes N    Bytes of one fetched body or saved file held in memory; required, no default\n  --max-redirects N     Redirects one fetch follows; required, no default\n\n\
+Options:\n  --workspace-root DIR  Confine fetch_and_save_markdown and search_saved below this directory\n  --max-body-bytes N    Bytes of one fetched body or saved file held in memory; required, no default\n  --max-redirects N     Redirects one fetch follows; required, no default\n  --max-message-bytes N Bytes of one incoming MCP message held in memory; required, no default\n\n\
 HTTP options:\n  --bind ADDR         Listen address (default: {DEFAULT_BIND})\n  --listen-stdin      Serve an inherited Unix listening socket on stdin\n  --path PATH         HTTP mount path (default: {DEFAULT_PATH})\n  --stateless         Disable sessionful HTTP mode\n  --json-response     Return application/json in stateless mode\n  --max-sessions N    Sessions kept at once; required in sessionful mode, no default\n"
     );
 }

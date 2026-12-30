@@ -150,6 +150,8 @@ mod inherited {
                 "1048576",
                 "--max-redirects",
                 "5",
+                "--max-message-bytes",
+                "8388608",
                 "--max-sessions",
                 "8",
                 "--workspace-root",
@@ -369,6 +371,8 @@ async fn search_saved_finds_a_brokered_loopback_page_saved_over_stdio() -> Resul
             "1048576",
             "--max-redirects",
             "5",
+            "--max-message-bytes",
+            "8388608",
         ])
         .env("DEFUDDLE_WORKSPACE_ROOT", root.path())
         .env("KAGMUS_BROKER_SOCKET", &broker_socket);
@@ -430,10 +434,17 @@ async fn search_saved_finds_a_brokered_loopback_page_saved_over_stdio() -> Resul
 #[tokio::test]
 async fn every_limit_is_required_and_zero_is_refused_by_name() -> Result<(), Box<dyn Error>> {
     for (arguments, named) in [
-        (&["stdio"][..], &["--max-body-bytes", "--max-redirects"][..]),
+        (
+            &["stdio"][..],
+            &["--max-body-bytes", "--max-redirects", "--max-message-bytes"][..],
+        ),
         (
             &["http", "--stateless", "--bind", "unbindable"],
-            &["--max-body-bytes", "--max-redirects"],
+            &["--max-body-bytes", "--max-redirects", "--max-message-bytes"],
+        ),
+        (
+            &["stdio", "--max-message-bytes", "0"],
+            &["--max-message-bytes"],
         ),
         (
             &["stdio", "--max-body-bytes", "0", "--max-redirects", "5"],

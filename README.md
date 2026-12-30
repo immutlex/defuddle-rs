@@ -208,13 +208,13 @@ cargo build --release --bin defuddle-mcp
 Run over stdio:
 
 ```bash
-target/release/defuddle-mcp stdio --max-body-bytes 4194304 --max-redirects 5
+target/release/defuddle-mcp stdio --max-body-bytes 4194304 --max-redirects 5 --max-message-bytes 8388608
 ```
 
 Run over HTTP:
 
 ```bash
-target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp --max-sessions 128 --max-body-bytes 4194304 --max-redirects 5
+target/release/defuddle-mcp http --bind 127.0.0.1:8080 --path /mcp --max-sessions 128 --max-body-bytes 4194304 --max-redirects 5 --max-message-bytes 8388608
 ```
 
 Current tools:
