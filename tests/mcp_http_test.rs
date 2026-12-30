@@ -26,7 +26,7 @@ async fn streamable_http_server_lists_defuddle_tools() -> Result<(), Box<dyn Err
     let addr = listener.local_addr()?;
 
     let handle = tokio::spawn(async move {
-        axum::serve(listener, router)
+        axum::serve(defuddle_rs::mcp::ClientListener::new(listener), router)
             .await
             .expect("http server should run");
     });
@@ -481,7 +481,7 @@ async fn an_embedded_server_keeps_to_its_session_limit() -> Result<(), Box<dyn E
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(async move {
-        axum::serve(listener, router)
+        axum::serve(defuddle_rs::mcp::ClientListener::new(listener), router)
             .await
             .expect("http server should run");
     });
@@ -502,4 +502,184 @@ async fn an_embedded_server_keeps_to_its_session_limit() -> Result<(), Box<dyn E
     server.abort();
     let _ = server.await;
     Ok(())
+}
+
+/// A Unix socket whose closing the test holds: it says that the server is
+/// closing it, and stays open until the test lets it go.
+#[cfg(unix)]
+struct HeldSocket {
+    socket: tokio::net::UnixStream,
+    hold: Option<Hold>,
+}
+
+#[cfg(unix)]
+struct Hold {
+    closing: tokio::sync::oneshot::Sender<()>,
+    released: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(unix)]
+impl Drop for HeldSocket {
+    fn drop(&mut self) {
+        if let Some(hold) = self.hold.take() {
+            let _ = hold.closing.send(());
+            // An error says the test is over, and the socket may close.
+            tokio::task::block_in_place(|| {
+                let _ = hold.released.recv();
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
+impl defuddle_rs::mcp::ClientSocket for HeldSocket {}
+
+#[cfg(unix)]
+impl tokio::io::AsyncRead for HeldSocket {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.socket).poll_read(context, buffer)
+    }
+}
+
+#[cfg(unix)]
+impl tokio::io::AsyncWrite for HeldSocket {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.socket).poll_write(context, buffer)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.socket).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.socket).poll_shutdown(context)
+    }
+}
+
+/// Holds the closing of the second connection it accepts.
+#[cfg(unix)]
+struct HoldingListener {
+    listener: tokio::net::UnixListener,
+    accepted: usize,
+    hold: Option<Hold>,
+}
+
+#[cfg(unix)]
+impl axum::serve::Listener for HoldingListener {
+    type Io = HeldSocket;
+    type Addr = tokio::net::unix::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (socket, address) = axum::serve::Listener::accept(&mut self.listener).await;
+        self.accepted += 1;
+        let hold = if self.accepted == 2 {
+            self.hold.take()
+        } else {
+            None
+        };
+        (HeldSocket { socket, hold }, address)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
+
+/// What the server knows of a listening stream it knows before the stream's
+/// socket closes, so a request the client sends afterwards comes after it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closing_stream_is_known_before_its_socket_closes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("held.sock");
+    let (closing_sender, closing) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let listener = HoldingListener {
+        listener: tokio::net::UnixListener::bind(&path).unwrap(),
+        accepted: 0,
+        hold: Some(Hold {
+            closing: closing_sender,
+            released,
+        }),
+    };
+    let router = defuddle_rs::mcp::DefuddleMcpServer::streamable_http_router(
+        "/mcp",
+        StreamableHttpServerConfig::default(),
+        None,
+        std::num::NonZeroUsize::MIN,
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(defuddle_rs::mcp::ClientListener::new(listener), router)
+            .await
+            .expect("http server should run");
+    });
+
+    let mut posts = connect(&path).await;
+    let (head, _) = exchange(&mut posts, None, false, INITIALIZE).await;
+    let id = session_id(&head);
+    let mut stream = connect(&path).await;
+    send(&mut stream, "GET", Some(&id), false, "").await;
+    assert!(read_head(&mut stream).await.starts_with("HTTP/1.1 200"));
+    drop(stream);
+    closing.await.unwrap();
+
+    // The server is closing the stream's socket and has not closed it. The
+    // client goes on, which keeps its session.
+    let (head, _) = exchange(&mut posts, Some(&id), false, PING).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
+    release.send(()).unwrap();
+    leave(posts).await;
+
+    assert!(ping(&path, &id).await.contains("200"));
+    server.abort();
+    let _ = server.await;
+}
+
+/// A stream the server itself ends was not cut: the session is kept when the
+/// client's last connection closes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stream_the_server_ends_leaves_the_session_without_its_client() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (_child, path, _dir) = sessionful_server(&["--max-sessions", "8"], None);
+    let mut posts = connect(&path).await;
+    let (head, _) = exchange(&mut posts, None, false, INITIALIZE).await;
+    let id = session_id(&head);
+
+    // The client has listened, and goes on without that stream.
+    let mut stream = connect(&path).await;
+    send(&mut stream, "GET", Some(&id), false, "").await;
+    assert!(read_head(&mut stream).await.starts_with("HTTP/1.1 200"));
+    leave(stream).await;
+    let (head, _) = exchange(&mut posts, Some(&id), false, PING).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
+
+    // It resumes after an event the server never sent, and the server ends
+    // that stream at once.
+    let mut resumed = connect(&path).await;
+    let request = format!(
+        "GET /mcp HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nMcp-Session-Id: {id}\r\nLast-Event-ID: never-sent\r\nConnection: close\r\n\r\n"
+    );
+    resumed.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    resumed.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+    leave(posts).await;
+
+    assert!(ping(&path, &id).await.contains("200"));
 }

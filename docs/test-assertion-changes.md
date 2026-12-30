@@ -49,3 +49,10 @@ WHY: an embedder could serve the router without the connection information, and 
 
 - `streamable_http_server_lists_defuddle_tools`. OLD: built `streamable_http_service` and mounted it itself. NEW: serves
   `stateless_http_router`; `streamable_http_service` and `streamable_http_service_with_workspace_root` are gone.
+
+## The server's listener says when a connection ends
+
+WHY: the server learned that a connection had closed only after its socket had, so a request the client sent next could arrive first.
+
+- `streamable_http_server_lists_defuddle_tools`, `an_embedded_server_keeps_to_its_session_limit`.
+  OLD: served the server on a tokio listener. NEW: on a `ClientListener` around it.
