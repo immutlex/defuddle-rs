@@ -12,8 +12,8 @@ use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use rmcp::{
     ErrorData, Json, ServerHandler,
-    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{ServerCapabilities, ServerInfo},
+    handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters},
+    model::{CallToolRequestParams, CallToolResponse, ServerCapabilities, ServerInfo},
     schemars::JsonSchema,
     service::{RequestContext, RoleServer},
     tool, tool_handler, tool_router,
@@ -469,6 +469,22 @@ impl DefuddleMcpServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for DefuddleMcpServer {
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        // The router lets go of the request before the tool runs. Kept here, the
+        // session counts as running until the tool is over, client or no client.
+        let _running = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<Arc<connection::Running>>())
+            .cloned();
+        let call = ToolCallContext::new(self, request, context);
+        self.tool_router.call(call).await
+    }
+
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "Use Defuddle tools to extract clean content and metadata from HTML or URLs."

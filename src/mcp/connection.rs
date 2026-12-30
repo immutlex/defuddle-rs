@@ -338,8 +338,9 @@ impl Drop for Place {
     }
 }
 
-/// Lives in a request's extensions for as long as the server works on it.
-struct Running {
+/// Lives in a request's extensions for as long as the server works on it, and in
+/// a tool's call until the call is over.
+pub(super) struct Running {
     sessions: Arc<Sessions>,
     id: SessionId,
 }
