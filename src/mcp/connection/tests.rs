@@ -101,7 +101,7 @@ mod served {
     use tokio::sync::{mpsc, oneshot};
 
     use super::super::super::{DefuddleMcpServer, session_manager};
-    use super::super::{ClientConnection, ClientListener, Sessions, hold_sessions};
+    use super::super::{ClientConnection, ClientListener, Running, Sessions, hold_sessions};
     use super::LIMIT;
 
     const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#;
@@ -697,6 +697,63 @@ mod served {
 
         let id = SessionId::from(id.as_str());
         assert_eq!(sessions.kept().sessions[&id].listening, 0);
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// The request outlives its connection, as a tool call that holds its
+    /// request's extensions does.
+    #[tokio::test]
+    async fn a_listening_client_that_goes_mid_request_keeps_its_session_until_the_request_is_over()
+    {
+        let manager = session_manager();
+        let sessions = Sessions::new(Arc::clone(&manager), NonZeroUsize::MIN, LIMIT);
+        let (take, mut taken) = mpsc::unbounded_channel::<Arc<Running>>();
+        let (open, mut streams) = mpsc::unbounded_channel();
+        let handler = move |request: Request| {
+            let response = if let Some(running) = request.extensions().get::<Arc<Running>>() {
+                take.send(Arc::clone(running))
+                    .unwrap_or_else(|_| panic!("the test is waiting"));
+                StatusCode::OK.into_response()
+            } else {
+                let (end, ended) = oneshot::channel();
+                open.send(end).expect("the test is waiting");
+                Response::new(Body::new(Later(Some(ended))))
+            };
+            std::future::ready(response)
+        };
+        let router = Router::new()
+            .fallback(handler)
+            .layer(from_fn_with_state(Arc::clone(&sessions), hold_sessions))
+            .into_make_service_with_connect_info::<ClientConnection>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(ClientListener::new(listener), router)
+                .await
+                .expect("http server should run");
+        });
+        let (id, _worker) = manager.create_session().await.unwrap();
+        let session = format!("Mcp-Session-Id: {id}\r\n");
+
+        let (stream, _) = request(address, "GET", &session, "").await;
+        let _open = streams.recv().await.unwrap();
+        let (post, _) = request(address, "POST", &session, "").await;
+        let running = taken.recv().await.unwrap();
+        leave(stream).await;
+        leave(post).await;
+
+        let (next, _next) = manager.create_session().await.unwrap();
+        sessions.join(&ClientConnection::default(), &next);
+        assert!(!sessions.admit(&next).await, "a running request was ended");
+        assert!(manager.has_session(&id).await.unwrap());
+
+        drop(running);
+        // Marked as the request ends; the close it starts has not run yet.
+        assert!(
+            sessions.kept().sessions[&id].ended,
+            "the session outlived the request of a client that was gone"
+        );
         server.abort();
         let _ = server.await;
     }
