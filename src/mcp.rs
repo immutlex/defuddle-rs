@@ -189,7 +189,11 @@ impl DefuddleMcpServer {
         limits: FetchLimits,
     ) -> HttpServer {
         let manager = session_manager();
-        let sessions = connection::Sessions::new(Arc::clone(&manager), max_sessions);
+        let sessions = connection::Sessions::new(
+            Arc::clone(&manager),
+            max_sessions,
+            config.max_request_body_bytes,
+        );
         let config = config.with_legacy_session_mode(true);
         Router::new()
             .nest_service(path, Self::service(config, workspace_root, manager, limits))
@@ -252,7 +256,8 @@ fn session_manager() -> Arc<LocalSessionManager> {
 impl DefuddleMcpServer {
     #[tool(
         name = "parse_html",
-        description = "Parse raw HTML for a source URL and return the full Defuddle extraction result."
+        description = "Parse raw HTML for a source URL and return the full Defuddle extraction result.",
+        annotations(read_only_hint = true)
     )]
     pub async fn parse_html(
         &self,
@@ -264,7 +269,8 @@ impl DefuddleMcpServer {
 
     #[tool(
         name = "fetch_and_parse_url",
-        description = "Fetch a URL over HTTP and return the full Defuddle extraction result."
+        description = "Fetch a URL over HTTP and return the full Defuddle extraction result.",
+        annotations(read_only_hint = true)
     )]
     pub async fn fetch_and_parse_url(
         &self,
@@ -280,7 +286,8 @@ impl DefuddleMcpServer {
 
     #[tool(
         name = "extract_metadata",
-        description = "Parse raw HTML for a source URL and return only extracted metadata fields."
+        description = "Parse raw HTML for a source URL and return only extracted metadata fields.",
+        annotations(read_only_hint = true)
     )]
     pub async fn extract_metadata(
         &self,
@@ -293,7 +300,8 @@ impl DefuddleMcpServer {
 
     #[tool(
         name = "extract_markdown",
-        description = "Parse raw HTML for a source URL and return markdown plus lightweight metadata."
+        description = "Parse raw HTML for a source URL and return markdown plus lightweight metadata.",
+        annotations(read_only_hint = true)
     )]
     pub async fn extract_markdown(
         &self,
@@ -410,7 +418,8 @@ impl DefuddleMcpServer {
 
     #[tool(
         name = "search_saved",
-        description = "Search saved Markdown under the configured workspace root and return up to `limit` ranked workspace-relative paths, titles, and snippets, with the total number of matches and the files too large to be read."
+        description = "Search saved Markdown under the configured workspace root and return up to `limit` ranked workspace-relative paths, titles, and snippets, with the total number of matches and the files too large to be read.",
+        annotations(read_only_hint = true)
     )]
     pub async fn search_saved(
         &self,
@@ -430,7 +439,8 @@ impl DefuddleMcpServer {
 
     #[tool(
         name = "fetch_url_markdown",
-        description = "Fetch a URL over HTTP and return the article as plain markdown text. Smaller than fetch_and_parse_url — stays within inline display limits."
+        description = "Fetch a URL over HTTP and return the article as plain markdown text. Smaller than fetch_and_parse_url — stays within inline display limits.",
+        annotations(read_only_hint = true)
     )]
     pub async fn fetch_url_markdown(
         &self,
